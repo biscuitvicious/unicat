@@ -1,0 +1,10 @@
+[package]
+name = "unicat"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nix = "0.31.3"
+thiserror = "2.0.19"
+unicode-segmentation = "1"
