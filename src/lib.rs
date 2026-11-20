@@ -1,3 +1,19 @@
+//! Unicode-aware strings: measuring, truncating, and `CString` conversion.
+//!
+//! - [`unicode`]: count text in runes, chars, or bytes ([`Length`]), split it
+//!   into runes ([`dissect`]), and measure it ([`weigh`]).
+//! - [`trunc`]: cap text at a [`Truncate`] budget with an [`Overflow`] mark,
+//!   via [`Truncate::curtail_str`], [`Truncate::curtail`],
+//!   [`Truncate::curtail_mut`], or [`Truncate::join_str`].
+//! - [`ffi`]: fallible `CString` conversions ([`TryIntoCString`]).
+//!
+//! ```rust
+//! use unicat::{Truncate, unicode::IntoLength};
+//!
+//! assert_eq!(Truncate::at(5).curtail_str("hello world"), "hell\u{2026}");
+//! assert_eq!(Truncate::at(4).curtail_str("hello"), "hel\u{2026}");
+//! ```
+
 use std::iter::once;
 
 pub mod ffi;
@@ -8,7 +24,18 @@ pub use ffi::*;
 pub use trunc::*;
 pub use unicode::*;
 
+/// Interleaves `delimiter` between iterator items.
+///
+/// The building block behind [`Truncate::join_str`]: join pieces with
+/// `values.delimit(delim)`, then feed them into a [`TruncateBuffer`].
+///
+/// ```rust
+/// use unicat::Delimit;
+/// let out: Vec<i32> = vec![1, 2, 3].delimit(0).collect();
+/// assert_eq!(out, vec![1, 0, 2, 0, 3]);
+/// ```
 pub trait Delimit<T> {
+    /// Yields each item, prefixed by `delimiter` except for the first.
     fn delimit(self, delimiter: T) -> impl Iterator<Item = T>;
 }
 
