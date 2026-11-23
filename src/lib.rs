@@ -6,21 +6,28 @@
 //!   via [`Truncate::curtail_str`], [`Truncate::curtail`],
 //!   [`Truncate::curtail_mut`], or [`Truncate::join_str`].
 //! - [`ffi`]: fallible `CString` conversions ([`TryIntoCString`]).
+//! - [`rope`]: zero-copy string composition and sub-slicing over `&str` chunks
+//!   ([`Rope`]).
 //!
 //! ```rust
-//! use unicat::{Truncate, unicode::IntoLength};
+//! use unicat::{Rope, Truncate, unicode::IntoLength};
 //!
 //! assert_eq!(Truncate::at(5).curtail_str("hello world"), "hell\u{2026}");
 //! assert_eq!(Truncate::at(4).curtail_str("hello"), "hel\u{2026}");
+//!
+//! let rope = Rope::from_slice(&["hello ", "world"]);
+//! assert_eq!(rope.slice(3..8), "lo wo");
 //! ```
 
 use std::iter::once;
 
 pub mod ffi;
+pub mod rope;
 pub mod trunc;
 pub mod unicode;
 
 pub use ffi::*;
+pub use rope::*;
 pub use trunc::*;
 pub use unicode::*;
 

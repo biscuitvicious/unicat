@@ -457,6 +457,11 @@ impl<'a> Deref for Grapheme<'a> {
 pub struct Weight<U: Unit>(Length<U>, Length<Byte>);
 
 impl<U: Unit> Weight<U> {
+    /// Creates a new `Weight` from the given unit length and byte length.
+    pub fn new(len: Length<U>, bytes: Length<Byte>) -> Self {
+        Self(len, bytes)
+    }
+
     /// Byte length of the consumed text.
     ///
     /// ```rust

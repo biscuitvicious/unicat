@@ -20,6 +20,8 @@
 
 use std::{borrow::Cow, ops::ControlFlow};
 
+use crate::rope::Rope;
+
 use super::{
     Delimit,
     unicode::{Byte, Length, Unit, Weight, weigh},
@@ -104,6 +106,19 @@ pub trait JoinTruncate<'a>: IntoIterator<Item = &'a str> + Sized {
     /// );
     /// ```
     fn join_enforce<U: Unit>(self, delimiter: &'a str, truncate: &Truncate<U>) -> String;
+
+    /// Join with `delimiter`, truncating to the policy's budget into a
+    /// zero-copy [`Rope`].
+    ///
+    /// ```rust
+    /// use unicat::{JoinTruncate, Truncate};
+    ///
+    /// let rope = ["alpha", "bravo", "charlie"].join_rope(", ", &Truncate::at(10));
+    /// assert_eq!(rope, "alpha, br\u{2026}");
+    /// ```
+    fn join_rope<U: Unit>(self, delimiter: &'a str, truncate: &Truncate<U>) -> Rope<'a> {
+        truncate.join_rope(self, delimiter)
+    }
 }
 
 impl<'a, I> JoinTruncate<'a> for I
@@ -239,6 +254,26 @@ impl<U: Unit> Truncate<U> {
         }
     }
 
+    /// Fresh zero-copy streaming buffer for this policy; feed with
+    /// [`RopeTruncateBuffer::append`].
+    ///
+    /// ```rust
+    /// use std::ops::ControlFlow;
+    /// use unicat::Truncate;
+    ///
+    /// let mut buf = Truncate::at(4).new_rope_buffer();
+    /// assert!(matches!(buf.append("hi"), ControlFlow::Continue(())));
+    /// assert_eq!(buf.into_rope(), "hi");
+    /// ```
+    pub fn new_rope_buffer<'a>(&self) -> RopeTruncateBuffer<'a, U> {
+        RopeTruncateBuffer {
+            state: self.new_state(),
+            chunks: Vec::new(),
+            total_len: 0,
+            truncated: false,
+        }
+    }
+
     /// Fresh planning state for this policy; drive with
     /// [`TruncateState::assume`].
     ///
@@ -285,6 +320,40 @@ impl<U: Unit> Truncate<U> {
                     Cow::Borrowed(head)
                 } else {
                     Cow::Owned(format!("{head}{mark}"))
+                }
+            }
+        }
+    }
+
+    /// Truncate a `&str` into a zero-allocation [`Rope`], borrowing the input
+    /// and the overflow mark without allocating an intermediate [`String`].
+    ///
+    /// Even when truncated, neither the prefix nor the overflow mark are
+    /// copied; they are retained as borrowed slices in the returned [`Rope`].
+    ///
+    /// ```rust
+    /// use unicat::{Rope, Truncate};
+    ///
+    /// let policy = Truncate::at(5);
+    /// let rope = policy.curtail_rope("hello world");
+    /// assert_eq!(rope, "hell\u{2026}");
+    /// assert_eq!(rope.num_chunks(), 2);
+    ///
+    /// let fits = policy.curtail_rope("hi");
+    /// assert_eq!(fits, "hi");
+    /// assert_eq!(fits.num_chunks(), 1);
+    /// ```
+    pub fn curtail_rope<'a>(&self, subject: &'a str) -> Rope<'a> {
+        match self.new_state().assume(subject) {
+            EnsureTruncate::None => Rope::from_chunk(subject),
+            EnsureTruncate::At(index, mark) => {
+                let head = &subject[..index];
+                if mark.is_empty() {
+                    Rope::from_chunk(head)
+                } else if head.is_empty() {
+                    Rope::from_chunk(mark)
+                } else {
+                    Rope::from_vec(vec![head, mark])
                 }
             }
         }
@@ -378,6 +447,35 @@ impl<U: Unit> Truncate<U> {
         I: IntoIterator<Item = &'a str>,
     {
         values.join_enforce(delimiter, &self)
+    }
+
+    /// Join items with a delimiter into a zero-copy [`Rope`], truncating the
+    /// result if it exceeds a maximum length (in runes by default).
+    ///
+    /// ```rust
+    /// use unicat::Truncate;
+    ///
+    /// let rope = Truncate::at(10).join_rope(["alpha", "bravo"], ", ");
+    /// assert_eq!(rope, "alpha, br\u{2026}");
+    /// ```
+    ///
+    /// Postconditions:
+    /// - The returned rope will have at most the length specified by the
+    ///   truncate's [`Length`], measured in the corresponding unit.
+    pub fn join_rope<'a, I>(&self, values: I, delimiter: &'a str) -> Rope<'a>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let mut buffer = self.new_rope_buffer();
+
+        for item in values.into_iter().delimit(delimiter) {
+            match buffer.append(item) {
+                ControlFlow::Continue(_) => {}
+                ControlFlow::Break(_) => break,
+            }
+        }
+
+        buffer.into_rope()
     }
 }
 
@@ -523,6 +621,113 @@ impl<U: Unit> TruncateBuffer<U> {
     /// ```
     pub fn into_string(self) -> String {
         self.result
+    }
+}
+
+/// Incremental zero-copy truncation buffer for joining streamed string slices
+/// into a [`Rope`].
+///
+/// Feed delimited pieces via [`RopeTruncateBuffer::append`]; it returns
+/// [`ControlFlow::Break`] once the budget is exhausted. Finish with
+/// [`RopeTruncateBuffer::into_rope`]. This is what [`Truncate::join_rope`] and
+/// [`JoinTruncate::join_rope`] use internally.
+///
+/// ```rust
+/// use std::ops::ControlFlow;
+/// use unicat::Truncate;
+///
+/// let mut buf = Truncate::at(4).new_rope_buffer();
+/// assert!(matches!(buf.append("hello"), ControlFlow::Break(())));
+/// assert_eq!(buf.into_rope(), "hel\u{2026}");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RopeTruncateBuffer<'a, U: Unit> {
+    state: TruncateState<U>,
+    chunks: Vec<&'a str>,
+    total_len: usize,
+    truncated: bool,
+}
+
+impl<'a, U: Unit> Default for RopeTruncateBuffer<'a, U> {
+    fn default() -> Self {
+        Self {
+            state: TruncateState::default(),
+            chunks: Vec::new(),
+            total_len: 0,
+            truncated: false,
+        }
+    }
+}
+
+impl<'a, U: Unit> RopeTruncateBuffer<'a, U> {
+    /// Append one piece; `Break` means the budget is exhausted and no
+    /// further pieces will fit.
+    ///
+    /// ```rust
+    /// use std::ops::ControlFlow;
+    /// use unicat::Truncate;
+    ///
+    /// let mut buf = Truncate::at(6).new_rope_buffer();
+    /// assert!(matches!(buf.append("hi"), ControlFlow::Continue(())));
+    /// assert!(matches!(buf.append(" there"), ControlFlow::Break(())));
+    /// assert_eq!(buf.into_rope(), "hi th\u{2026}");
+    /// ```
+    pub fn append(&mut self, item: &'a str) -> ControlFlow<()> {
+        if self.truncated {
+            return ControlFlow::Break(());
+        }
+
+        match self.state.assume(item) {
+            EnsureTruncate::None => {
+                if !item.is_empty() {
+                    self.total_len += item.len();
+                    self.chunks.push(item);
+                }
+                ControlFlow::Continue(())
+            }
+            EnsureTruncate::At(index, mark) => {
+                self.truncated = true;
+                if index <= self.total_len {
+                    let mut cut_chunks = Vec::new();
+                    let mut cur = 0;
+                    for &chunk in &self.chunks {
+                        let next = cur + chunk.len();
+                        if index <= cur {
+                            break;
+                        } else if index < next {
+                            cut_chunks.push(&chunk[..index - cur]);
+                            break;
+                        } else {
+                            cut_chunks.push(chunk);
+                        }
+                        cur = next;
+                    }
+                    self.chunks = cut_chunks;
+                } else {
+                    let take = index - self.total_len;
+                    if take > 0 {
+                        self.chunks.push(&item[..take]);
+                    }
+                }
+                if !mark.is_empty() {
+                    self.chunks.push(mark);
+                }
+                ControlFlow::Break(())
+            }
+        }
+    }
+
+    /// The truncated result collected so far as a zero-copy [`Rope`].
+    ///
+    /// ```rust
+    /// use unicat::Truncate;
+    ///
+    /// let mut buf = Truncate::at(100).new_rope_buffer();
+    /// buf.append("hi");
+    /// assert_eq!(buf.into_rope(), "hi");
+    /// ```
+    pub fn into_rope(self) -> Rope<'a> {
+        Rope::from_vec(self.chunks)
     }
 }
 
@@ -1903,5 +2108,87 @@ mod tests {
         let w = g.weight::<Rune>();
         assert_eq!(*w, Rune::length_of(1));
         assert_eq!(*w.bytes(), 3);
+    }
+
+    // --- Rope integration tests ---
+
+    #[test]
+    fn test_curtail_rope_fits() {
+        let policy = Truncate::at(10);
+        let rope = policy.curtail_rope("hello");
+        assert_eq!(rope, "hello");
+        assert_eq!(rope.num_chunks(), 1);
+        assert_eq!(rope.as_str(), Some("hello"));
+    }
+
+    #[test]
+    fn test_curtail_rope_truncated() {
+        let policy = Truncate::at(5);
+        let rope = policy.curtail_rope("hello world");
+        assert_eq!(rope, "hell\u{2026}");
+        assert_eq!(rope.num_chunks(), 2);
+        assert_eq!(rope.chunks(), &["hell", "\u{2026}"]);
+    }
+
+    #[test]
+    fn test_curtail_rope_cut() {
+        let policy = Truncate::at(4).with(Overflow::Cut);
+        let rope = policy.curtail_rope("hello");
+        assert_eq!(rope, "hell");
+        assert_eq!(rope.num_chunks(), 1);
+        assert_eq!(rope.as_str(), Some("hell"));
+    }
+
+    #[test]
+    fn test_curtail_rope_empty() {
+        let policy = Truncate::at(5);
+        let rope = policy.curtail_rope("");
+        assert!(rope.is_empty());
+        assert_eq!(rope.as_str(), Some(""));
+    }
+
+    #[test]
+    fn test_join_rope() {
+        let rope = Truncate::at(10).join_rope(["alpha", "bravo"], ", ");
+        assert_eq!(rope, "alpha, br\u{2026}");
+        assert_eq!(rope.chunks(), &["alpha", ", ", "br", "\u{2026}"]);
+    }
+
+    #[test]
+    fn test_join_rope_fits() {
+        let rope = Truncate::at(20).join_rope(["alpha", "bravo"], ", ");
+        assert_eq!(rope, "alpha, bravo");
+        assert_eq!(rope.chunks(), &["alpha", ", ", "bravo"]);
+    }
+
+    #[test]
+    fn test_join_truncate_trait_join_rope() {
+        let rope = ["foo", "bar", "baz"].join_rope("-", &Truncate::at(7));
+        assert_eq!(rope, "foo-ba\u{2026}");
+        assert_eq!(rope.chunks(), &["foo", "-", "ba", "\u{2026}"]);
+    }
+
+    #[test]
+    fn test_rope_buffer_matches_curtail() {
+        use std::ops::ControlFlow;
+        let policy = Truncate::at(5);
+        let mut buf = policy.new_rope_buffer();
+        for piece in ["hello", " ", "world"].delimit("") {
+            if matches!(buf.append(piece), ControlFlow::Break(())) {
+                break;
+            }
+        }
+        assert_eq!(buf.into_rope(), policy.curtail_str("hello world"));
+    }
+
+    #[test]
+    fn test_rope_buffer_truncation_point_in_earlier_piece() {
+        use std::ops::ControlFlow;
+        let mut buf = Truncate::at(5).new_rope_buffer();
+        assert!(matches!(buf.append("hello"), ControlFlow::Continue(())));
+        assert!(matches!(buf.append(" world"), ControlFlow::Break(())));
+        let rope = buf.into_rope();
+        assert_eq!(rope, "hell\u{2026}");
+        assert_eq!(rope.chunks(), &["hell", "\u{2026}"]);
     }
 }
