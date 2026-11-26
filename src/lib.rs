@@ -6,8 +6,8 @@
 //!   via [`Truncate::curtail_str`], [`Truncate::curtail`],
 //!   [`Truncate::curtail_mut`], or [`Truncate::join_str`].
 //! - [`ffi`]: fallible `CString` conversions ([`TryIntoCString`]).
-//! - [`rope`]: zero-copy string composition and sub-slicing over `&str` chunks
-//!   ([`Rope`]).
+//! - [`rope`]: zero-copy composition and sub-slicing over borrowed chunks
+//!   ([`Rope`] for `&str`, [`ByteRope`] for `&[u8]`).
 //!
 //! ```rust
 //! use unicat::{Rope, Truncate, unicode::IntoLength};

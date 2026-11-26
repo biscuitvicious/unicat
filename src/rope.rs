@@ -1,14 +1,21 @@
-//! Zero-copy string composition and sub-slicing over `&str` chunks.
+//! Zero-copy composition and sub-slicing over borrowed chunks.
 //!
 //! [`Rope`] represents text as a contiguous sequence of string slices
-//! (`&[&str]`). It allows constructing, inspecting, and sub-slicing strings
+//! (`&[&str]`); [`ByteRope`] is the same machinery over byte slices
+//! (`&[&[u8]]`). Both allow constructing, inspecting, and sub-slicing values
 //! composed from multiple disjoint slices without allocating an intermediate
-//! [`String`] until explicitly requested.
+//! `String`/`Vec<u8>` until explicitly requested.
 //!
-//! Under the hood, chunks are backed by [`Cow<'a, [&'a str]>`]. When
-//! constructed from a borrowed slice of slices (`&[&str]`), no heap allocation
-//! occurs. Operations like [`Rope::slice`] preserve borrowed sub-slices
-//! whenever the range aligns with existing chunk boundaries.
+//! The two are one type, parameterized by chunk kind: [`Rope<'a, C>`] where `C`
+//! is `str` (the default) or `[u8]`. Storage is [`Cow<'a, [&'a C]>`]: when
+//! constructed from a borrowed slice of slices (`&[&str]` / `&[&[u8]]`), no
+//! heap allocation occurs. Operations like [`Rope::slice`] preserve borrowed
+//! sub-slices whenever the range aligns with existing chunk boundaries.
+//!
+//! The only behavioural difference between text and bytes is the *cut policy*:
+//! a text rope refuses to cut inside a UTF-8 code point ([`Rope::get`] returns
+//! `None`), while a byte rope can cut anywhere. That policy is the entirety of
+//! the [`Chunk`] trait; everything else is shared.
 //!
 //! ```rust
 //! use unicat::Rope;
@@ -23,6 +30,17 @@
 //!
 //! // Display and formatting without intermediate allocation
 //! assert_eq!(format!("{rope}"), "hello world!");
+//! ```
+//!
+//! ```rust
+//! use unicat::ByteRope;
+//!
+//! let rope = ByteRope::from_vec(vec![&b"\x7fELF"[..], &b"\x02\x01"[..]]);
+//! assert_eq!(rope.len(), 6);
+//!
+//! // Bytes may be cut anywhere — no code-point boundaries to respect
+//! assert_eq!(rope.slice(1..3).as_slice(), Some(&b"EL"[..]));
+//! assert_eq!(rope.slice(3..5).to_vec(), b"F\x02");
 //! ```
 
 use std::{
@@ -41,25 +59,158 @@ use crate::{
     unicode::{Byte, Length, Unit, Weight},
 };
 
-/// A string represented as a sequence of borrowed `&str` chunks.
-///
-/// `Rope` supports standard inspection, search, and iteration methods from
-/// [`str`] and [`String`], while providing zero-copy or minimal-copy
-/// sub-slicing.
-#[derive(Clone, Default)]
-pub struct Rope<'a> {
-    chunks: Cow<'a, [&'a str]>,
+// --- Chunk kinds ---
+
+mod sealed {
+    pub trait Sealed {}
+
+    impl Sealed for str {}
+    impl Sealed for [u8] {}
 }
 
-impl<'a> Rope<'a> {
+/// The chunk kinds a [`Rope`] can be built from: `str` for text, `[u8]` for
+/// bytes.
+///
+/// This trait is sealed; it is implemented only for `str` and `[u8]`. It exists
+/// so [`Rope`] can share its storage, slicing, and search machinery between the
+/// two while keeping each kind's cut policy.
+pub trait Chunk: sealed::Sealed + 'static {
+    /// The chunk's bytes.
+    fn as_bytes(&self) -> &[u8];
+
+    /// Whether `rel` is a valid cut point within this chunk.
+    ///
+    /// For `str` this is a UTF-8 code point boundary check; for `[u8]` every
+    /// position is a valid cut.
+    fn is_cut(&self, rel: usize) -> bool;
+
+    /// Sub-slices this chunk to `from..to`.
+    ///
+    /// ### Preconditions
+    /// - `from <= to <= self.as_bytes().len()`
+    /// - `from` and `to` are valid cut points (see [`Chunk::is_cut`]).
+    fn sub(&self, from: usize, to: usize) -> &Self;
+
+    /// The empty chunk of this kind.
+    fn empty() -> &'static Self;
+}
+
+impl Chunk for str {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        str::as_bytes(self)
+    }
+
+    #[inline]
+    fn is_cut(&self, rel: usize) -> bool {
+        self.is_char_boundary(rel)
+    }
+
+    #[inline]
+    fn sub(&self, from: usize, to: usize) -> &Self {
+        &self[from..to]
+    }
+
+    #[inline]
+    fn empty() -> &'static Self {
+        ""
+    }
+}
+
+impl Chunk for [u8] {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        self
+    }
+
+    #[inline]
+    fn is_cut(&self, _rel: usize) -> bool {
+        true
+    }
+
+    #[inline]
+    fn sub(&self, from: usize, to: usize) -> &Self {
+        &self[from..to]
+    }
+
+    #[inline]
+    fn empty() -> &'static Self {
+        &[]
+    }
+}
+
+/// A string or byte sequence represented as a sequence of borrowed chunks.
+///
+/// `C` selects the chunk kind: `str` (the default) for text, `[u8]` for raw
+/// bytes ([`ByteRope`]). `Rope` supports standard inspection, search, and
+/// iteration methods from [`str`] and [`String`], while providing zero-copy or
+/// minimal-copy sub-slicing.
+///
+/// ```rust
+/// use unicat::{ByteRope, Rope};
+///
+/// let text: Rope = Rope::from_slice(&["a", "b"]);
+/// let bytes: ByteRope = ByteRope::from_vec(vec![&b"a"[..], &b"b"[..]]);
+/// assert_eq!(text.chunks(), &["a", "b"]);
+/// assert_eq!(bytes.chunks(), &[&b"a"[..], &b"b"[..]]);
+/// ```
+pub struct Rope<'a, C: ?Sized + Chunk = str> {
+    chunks: Cow<'a, [&'a C]>,
+}
+
+impl<'a, C: ?Sized + Chunk> Clone for Rope<'a, C> {
+    fn clone(&self) -> Self {
+        Self {
+            chunks: self.chunks.clone(),
+        }
+    }
+}
+
+impl<'a, C: ?Sized + Chunk> Default for Rope<'a, C> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A [`Rope`] over raw byte slices (`&[&[u8]]`).
+///
+/// Unlike [`Rope`], a byte rope can be sub-sliced at any byte offset: there are
+/// no code point boundaries to respect. This makes it suitable for building
+/// scatter/gather buffers from path, argument, and environment byte fragments
+/// without materialising a contiguous `Vec<u8>` or a `CString`.
+pub type ByteRope<'a> = Rope<'a, [u8]>;
+
+impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
+    /// Borrows a slice of chunks without copying (private constructor).
+    const fn from_borrowed(chunks: &'a [&'a C]) -> Self {
+        Self {
+            chunks: Cow::Borrowed(chunks),
+        }
+    }
+
+    /// Takes ownership of a chunk vector (private constructor).
+    fn from_owned(chunks: Vec<&'a C>) -> Self {
+        Self {
+            chunks: Cow::Owned(chunks),
+        }
+    }
+
     /// Creates an empty `Rope`.
     ///
-    /// ```rust
-    /// use unicat::Rope;
+    /// The chunk kind is normally inferred from the surrounding code.
+    /// [`ByteRope`] pins it through the alias, so `ByteRope::new()` always
+    /// resolves; a bare `Rope::new()` with nothing else constraining the kind
+    /// needs a type annotation (`let rope: Rope = Rope::new();`).
     ///
-    /// let rope = Rope::new();
+    /// ```rust
+    /// use unicat::{ByteRope, Rope};
+    ///
+    /// let rope: Rope = Rope::new();
     /// assert!(rope.is_empty());
     /// assert_eq!(rope.len(), 0);
+    ///
+    /// let bytes = ByteRope::new();
+    /// assert!(bytes.is_empty());
     /// ```
     #[inline]
     pub const fn new() -> Self {
@@ -74,9 +225,10 @@ impl<'a> Rope<'a> {
         Self::new()
     }
 
-    /// Creates a `Rope` borrowing an existing slice of string slices.
+    /// Creates a `Rope` borrowing an existing slice of chunks.
     ///
-    /// No heap allocations occur.
+    /// No heap allocations occur, and the chunk kind is inferred from the
+    /// slice.
     ///
     /// ```rust
     /// use unicat::Rope;
@@ -86,13 +238,13 @@ impl<'a> Rope<'a> {
     /// assert_eq!(rope, "abc");
     /// ```
     #[inline]
-    pub const fn from_slice(chunks: &'a [&'a str]) -> Self {
+    pub const fn from_slice(chunks: &'a [&'a C]) -> Self {
         Self {
             chunks: Cow::Borrowed(chunks),
         }
     }
 
-    /// Creates a `Rope` owning a vector of string slices.
+    /// Creates a `Rope` owning a vector of chunks.
     ///
     /// ```rust
     /// use unicat::Rope;
@@ -101,14 +253,13 @@ impl<'a> Rope<'a> {
     /// assert_eq!(rope, "hello world");
     /// ```
     #[inline]
-    pub fn from_vec(chunks: Vec<&'a str>) -> Self {
+    pub fn from_vec(chunks: Vec<&'a C>) -> Self {
         Self {
             chunks: Cow::Owned(chunks),
         }
     }
 
-    /// Creates a `Rope` from a single string slice with arbitrary lifetime
-    /// `'a`.
+    /// Creates a `Rope` from a single chunk.
     ///
     /// ```rust
     /// use unicat::Rope;
@@ -116,32 +267,16 @@ impl<'a> Rope<'a> {
     /// let rope = Rope::from_chunk("single");
     /// assert_eq!(rope, "single");
     /// ```
-    pub fn from_chunk(s: &'a str) -> Self {
-        if s.is_empty() {
+    pub fn from_chunk(chunk: &'a C) -> Self {
+        if chunk.as_bytes().is_empty() {
             Self::empty()
         } else {
-            Self::from_vec(vec![s])
+            Self::from_vec(vec![chunk])
         }
     }
-}
 
-impl Rope<'static> {
-    /// Creates a `Rope` from a static string slice.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let rope = Rope::from_static("constant");
-    /// assert_eq!(rope, "constant");
-    /// ```
-    pub fn from_static(s: &'static str) -> Self {
-        Self::from_chunk(s)
-    }
-}
-
-impl<'a> Rope<'a> {
-    /// Composes an iterator of string slices with an interleaved delimiter
-    /// into a `Rope`, without concatenating the text into an owned `String`.
+    /// Composes an iterator of chunks with an interleaved delimiter into a
+    /// `Rope`, without concatenating into an owned buffer.
     ///
     /// ```rust
     /// use unicat::Rope;
@@ -151,20 +286,20 @@ impl<'a> Rope<'a> {
     /// assert_eq!(path, "usr/local/bin");
     /// assert_eq!(path.num_chunks(), 5);
     /// ```
-    pub fn join<I>(items: I, delimiter: &'a str) -> Self
+    pub fn join<I>(items: I, delimiter: &'a C) -> Self
     where
-        I: IntoIterator<Item = &'a str>,
+        I: IntoIterator<Item = &'a C>,
     {
         let mut chunks = Vec::new();
         for item in items.into_iter().delimit(delimiter) {
-            if !item.is_empty() {
+            if !item.as_bytes().is_empty() {
                 chunks.push(item);
             }
         }
-        Self::from_vec(chunks)
+        Self::from_owned(chunks)
     }
 
-    /// Total length of the rope in UTF-8 bytes.
+    /// Total length of the rope in bytes.
     ///
     /// ```rust
     /// use unicat::Rope;
@@ -174,7 +309,532 @@ impl<'a> Rope<'a> {
     /// ```
     #[inline]
     pub fn len(&self) -> usize {
-        self.chunks.iter().map(|c| c.len()).sum()
+        self.chunks.iter().map(|c| c.as_bytes().len()).sum()
+    }
+
+    /// Returns `true` if the rope contains no bytes.
+    ///
+    /// ```rust
+    /// use unicat::{ByteRope, Rope};
+    ///
+    /// assert!(ByteRope::empty().is_empty());
+    /// assert!(Rope::from_slice(&["", ""]).is_empty());
+    /// assert!(!Rope::from_slice(&["a"]).is_empty());
+    /// ```
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.chunks.iter().all(|c| c.as_bytes().is_empty())
+    }
+
+    /// Returns a slice of the underlying chunks.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let rope = Rope::from_slice(&["foo", "bar"]);
+    /// assert_eq!(rope.chunks(), &["foo", "bar"]);
+    /// ```
+    #[inline]
+    pub fn chunks(&self) -> &[&'a C] {
+        &self.chunks
+    }
+
+    /// Returns the number of chunks composing the rope.
+    #[inline]
+    pub fn num_chunks(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Unwraps the rope into its underlying `Vec<&'a C>` of chunks.
+    pub fn into_chunks(self) -> Vec<&'a C> {
+        self.chunks.into_owned()
+    }
+
+    /// If this rope can be represented as a single contiguous chunk without
+    /// copying, returns `Some(&'a C)`.
+    ///
+    /// This is `Some` when the rope is empty or composed of exactly one
+    /// non-empty chunk.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let single = Rope::from_slice(&["single"]);
+    /// assert_eq!(single.as_chunk(), Some("single"));
+    ///
+    /// let multi = Rope::from_slice(&["multi", "ple"]);
+    /// assert_eq!(multi.as_chunk(), None);
+    /// ```
+    pub fn as_chunk(&self) -> Option<&'a C> {
+        let mut non_empty = self
+            .chunks
+            .iter()
+            .copied()
+            .filter(|c| !c.as_bytes().is_empty());
+        match (non_empty.next(), non_empty.next()) {
+            (None, None) => Some(C::empty()),
+            (Some(first), None) => Some(first),
+            _ => None,
+        }
+    }
+
+    /// Returns the byte at the given index, if within bounds.
+    #[inline]
+    pub fn byte_at(&self, index: usize) -> Option<u8> {
+        let mut offset = 0;
+        for chunk in self.chunks.iter() {
+            let chunk_len = chunk.as_bytes().len();
+            if index < offset + chunk_len {
+                return Some(chunk.as_bytes()[index - offset]);
+            }
+            offset += chunk_len;
+        }
+        None
+    }
+
+    /// Returns an iterator over the bytes of the rope.
+    ///
+    /// Supports forward and reverse iteration.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let rope = Rope::from_slice(&["a", "bc"]);
+    /// let bytes: Vec<u8> = rope.bytes().collect();
+    /// assert_eq!(bytes, b"abc");
+    ///
+    /// let rev: Vec<u8> = rope.bytes().rev().collect();
+    /// assert_eq!(rev, b"cba");
+    /// ```
+    pub fn bytes(&self) -> impl DoubleEndedIterator<Item = u8> + '_ {
+        self.chunks
+            .iter()
+            .flat_map(|c| c.as_bytes().iter().copied())
+    }
+
+    /// Returns a sub-rope over the given range, or `None` if the range is out
+    /// of bounds or crosses a disallowed cut.
+    ///
+    /// For text, a cut may not fall inside a UTF-8 code point; for bytes every
+    /// offset is a valid cut.
+    ///
+    /// Whenever possible, if the range aligns with existing chunk boundaries
+    /// of a borrowed rope, the returned `Rope` remains completely zero-copy
+    /// (`Cow::Borrowed`).
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let rope = Rope::from_slice(&["hello ", "beautiful ", "world!"]);
+    /// assert_eq!(rope.get(6..15), Some(Rope::from_slice(&["beautiful"])));
+    /// assert_eq!(rope.get(0..5), Some(Rope::from_slice(&["hello"])));
+    /// assert_eq!(rope.get(100..200), None);
+    /// ```
+    pub fn get<R>(&self, range: R) -> Option<Self>
+    where
+        R: RangeBounds<usize>,
+    {
+        let total_len = self.len();
+        let (start, end) = resolve_range(range, total_len)?;
+
+        if start == end {
+            return Some(Self::from_borrowed(&[]));
+        }
+
+        if start == 0 && end == total_len {
+            return Some(self.clone());
+        }
+
+        let mut offset = 0;
+        let mut start_chunk = None;
+        let mut end_chunk = None;
+
+        for (i, chunk) in self.chunks.iter().enumerate() {
+            let chunk_len = chunk.as_bytes().len();
+            let next_offset = offset + chunk_len;
+
+            if start_chunk.is_none() && start < next_offset {
+                let start_rel = start - offset;
+                if !chunk.is_cut(start_rel) {
+                    return None;
+                }
+                start_chunk = Some((i, start_rel));
+            }
+
+            if end_chunk.is_none() && end <= next_offset && end > offset {
+                let end_rel = end - offset;
+                if !chunk.is_cut(end_rel) {
+                    return None;
+                }
+                end_chunk = Some((i, end_rel));
+            }
+
+            if start_chunk.is_some() && end_chunk.is_some() {
+                break;
+            }
+
+            offset = next_offset;
+        }
+
+        let (sc_idx, sc_rel) = start_chunk?;
+        let (ec_idx, ec_rel) = end_chunk?;
+
+        // Whole chunks that line up exactly can be borrowed in place.
+        if sc_rel == 0
+            && ec_rel == self.chunks[ec_idx].as_bytes().len()
+            && let Cow::Borrowed(b) = self.chunks
+        {
+            return Some(Self {
+                chunks: Cow::Borrowed(&b[sc_idx..=ec_idx]),
+            });
+        }
+
+        let mut out = Vec::with_capacity(ec_idx - sc_idx + 1);
+        if sc_idx == ec_idx {
+            let chunk = self.chunks[sc_idx];
+            out.push(chunk.sub(sc_rel, ec_rel));
+        } else {
+            let first = self.chunks[sc_idx];
+            if sc_rel < first.as_bytes().len() {
+                out.push(first.sub(sc_rel, first.as_bytes().len()));
+            }
+            out.extend_from_slice(&self.chunks[sc_idx + 1..ec_idx]);
+            let last = self.chunks[ec_idx];
+            if ec_rel > 0 {
+                out.push(last.sub(0, ec_rel));
+            }
+        }
+        Some(Self::from_owned(out))
+    }
+
+    /// Returns a sub-rope over the given range.
+    ///
+    /// # Panics
+    /// Panics if the range is out of bounds or crosses a disallowed cut (for
+    /// text, a position inside a UTF-8 code point).
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let rope = Rope::from_slice(&["alpha", "bravo", "charlie"]);
+    /// assert_eq!(rope.slice(5..10), "bravo");
+    /// assert_eq!(rope.slice(..5), "alpha");
+    /// assert_eq!(rope.slice(10..), "charlie");
+    /// ```
+    pub fn slice<R>(&self, range: R) -> Self
+    where
+        R: RangeBounds<usize>,
+    {
+        self.get(range)
+            .expect("byte index out of bounds or not a valid cut point")
+    }
+
+    /// Divides one rope into two at an index.
+    ///
+    /// The first will contain all bytes from `[0, mid)` (excluding the index
+    /// byte itself) and the second will contain all bytes from `[mid, len)`.
+    ///
+    /// # Panics
+    /// Panics if `mid` is not a valid cut (for text, not a UTF-8 code point
+    /// boundary), or if it is beyond the end of the rope.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let rope = Rope::from_slice(&["hello ", "world"]);
+    /// let (left, right) = rope.split_at(6);
+    /// assert_eq!(left, "hello ");
+    /// assert_eq!(right, "world");
+    /// ```
+    pub fn split_at(&self, mid: usize) -> (Self, Self) {
+        (self.slice(..mid), self.slice(mid..))
+    }
+
+    /// Appends a chunk to this rope.
+    ///
+    /// Transitions internal storage to an owned vector if currently borrowed.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let mut rope = Rope::from_slice(&["foo"]);
+    /// rope.push("bar");
+    /// assert_eq!(rope, "foobar");
+    /// ```
+    pub fn push(&mut self, chunk: &'a C) {
+        if !chunk.as_bytes().is_empty() {
+            self.chunks.to_mut().push(chunk);
+        }
+    }
+
+    /// Appends another rope to this rope.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let mut a = Rope::from_slice(&["hello", " "]);
+    /// let b = Rope::from_slice(&["world", "!"]);
+    /// a.push_rope(b);
+    /// assert_eq!(a, "hello world!");
+    /// ```
+    pub fn push_rope(&mut self, other: Rope<'a, C>) {
+        for chunk in other.into_chunks() {
+            self.push(chunk);
+        }
+    }
+
+    /// Clears the rope, removing all chunks.
+    pub fn clear(&mut self) {
+        self.chunks.to_mut().clear();
+    }
+
+    /// Compresses the rope by removing empty chunks.
+    pub fn compact(&mut self) {
+        self.chunks.to_mut().retain(|c| !c.as_bytes().is_empty());
+    }
+
+    /// Returns a new rope with `self` repeated `n` times.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let rope = Rope::from_slice(&["a", "b"]);
+    /// let repeated = rope.repeat(3);
+    /// assert_eq!(repeated, "ababab");
+    /// ```
+    pub fn repeat(&self, n: usize) -> Self {
+        if n == 0 || self.is_empty() {
+            return Self::from_borrowed(&[]);
+        }
+        if n == 1 {
+            return self.clone();
+        }
+        let mut out = Vec::with_capacity(self.chunks.len() * n);
+        for _ in 0..n {
+            out.extend_from_slice(&self.chunks);
+        }
+        Self::from_owned(out)
+    }
+
+    /// Returns an iterator over the lines of the rope as sub-ropes.
+    ///
+    /// Lines are split on `\n` or `\r\n`; the terminators are stripped. For
+    /// text this yields valid `&str` sub-ropes, for bytes it yields byte
+    /// sub-ropes.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let rope = Rope::from_slice(&["first\nsec", "ond\r\nthird"]);
+    /// let lines: Vec<Rope> = rope.lines().collect();
+    /// assert_eq!(lines[0], "first");
+    /// assert_eq!(lines[1], "second");
+    /// assert_eq!(lines[2], "third");
+    /// ```
+    pub fn lines(&self) -> Lines<'a, C> {
+        Lines {
+            rope: self.clone(),
+            offset: 0,
+        }
+    }
+
+    /// Returns `true` if the rope starts with the given prefix.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let rope = Rope::from_slice(&["hello ", "world"]);
+    /// assert!(rope.starts_with("hello"));
+    /// assert!(rope.starts_with("hello w"));
+    /// assert!(!rope.starts_with("world"));
+    /// ```
+    pub fn starts_with(&self, pat: &C) -> bool {
+        let pat = pat.as_bytes();
+        if pat.is_empty() {
+            return true;
+        }
+        self.matches_at(0, pat)
+    }
+
+    /// Returns `true` if the rope ends with the given suffix.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let rope = Rope::from_slice(&["hello ", "world"]);
+    /// assert!(rope.ends_with("world"));
+    /// assert!(rope.ends_with("o world"));
+    /// assert!(!rope.ends_with("hello"));
+    /// ```
+    pub fn ends_with(&self, pat: &C) -> bool {
+        let pat = pat.as_bytes();
+        match self.len().checked_sub(pat.len()) {
+            Some(start) => self.matches_at(start, pat),
+            None => false,
+        }
+    }
+
+    /// Returns `true` if the given pattern matches a substring of the rope.
+    ///
+    /// Matches across chunk boundaries.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let rope = Rope::from_slice(&["strad", "dling"]);
+    /// assert!(rope.contains("addl"));
+    /// assert!(!rope.contains("missing"));
+    /// ```
+    pub fn contains(&self, pat: &C) -> bool {
+        self.find(pat).is_some()
+    }
+
+    /// Returns the byte index of the first match of the given pattern,
+    /// matching across chunk boundaries.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let rope = Rope::from_slice(&["foo ", "bar ", "baz"]);
+    /// assert_eq!(rope.find("bar"), Some(4));
+    /// assert_eq!(rope.find("o b"), Some(2)); // spans chunk boundary
+    /// assert_eq!(rope.find("qux"), None);
+    /// ```
+    pub fn find(&self, pat: &C) -> Option<usize> {
+        let pat = pat.as_bytes();
+        if pat.is_empty() {
+            return Some(0);
+        }
+        if pat.len() > self.len() {
+            return None;
+        }
+        if self.chunks.len() == 1 {
+            return find_bytes(self.chunks[0].as_bytes(), pat);
+        }
+
+        let first_byte = pat[0];
+        let mut offset = 0;
+        for chunk in self.chunks.iter() {
+            let chunk_bytes = chunk.as_bytes();
+            let mut chunk_pos = 0;
+            while let Some(pos) = chunk_bytes[chunk_pos..]
+                .iter()
+                .position(|&b| b == first_byte)
+            {
+                let abs_idx = offset + chunk_pos + pos;
+                if abs_idx + pat.len() > self.len() {
+                    return None;
+                }
+                if self.is_cut(abs_idx) && self.matches_at(abs_idx, pat) {
+                    return Some(abs_idx);
+                }
+                chunk_pos += pos + 1;
+                if chunk_pos >= chunk_bytes.len() {
+                    break;
+                }
+            }
+            offset += chunk_bytes.len();
+        }
+        None
+    }
+
+    /// Returns the byte index for the first character of the last match of the
+    /// pattern in this rope.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let rope = Rope::from_slice(&["abc", "abc", "abc"]);
+    /// assert_eq!(rope.rfind("bc"), Some(7));
+    /// assert_eq!(rope.rfind("cabc"), Some(5)); // spans chunk boundary
+    /// ```
+    pub fn rfind(&self, pat: &C) -> Option<usize> {
+        let pat = pat.as_bytes();
+        if pat.is_empty() {
+            return Some(self.len());
+        }
+        if pat.len() > self.len() {
+            return None;
+        }
+        if self.chunks.len() == 1 {
+            return rfind_bytes(self.chunks[0].as_bytes(), pat);
+        }
+
+        let first_byte = pat[0];
+        let max_start = self.len() - pat.len();
+
+        (0..=max_start).rev().find(|&i| {
+            self.byte_at(i) == Some(first_byte) && self.is_cut(i) && self.matches_at(i, pat)
+        })
+    }
+
+    /// Returns `true` if `index` is a valid cut point in this rope.
+    ///
+    /// For text that means a UTF-8 code point boundary; for bytes, every index
+    /// within `0..=len` is a valid cut.
+    fn is_cut(&self, index: usize) -> bool {
+        if index == 0 {
+            return true;
+        }
+        let mut offset = 0;
+        for chunk in self.chunks.iter() {
+            let next = offset + chunk.as_bytes().len();
+            if index < next {
+                return chunk.is_cut(index - offset);
+            }
+            if index == next {
+                return true;
+            }
+            offset = next;
+        }
+        false
+    }
+
+    /// Returns `true` if `pat` occurs at byte `index` (which must be in bounds
+    /// for `pat`).
+    fn matches_at(&self, index: usize, pat: &[u8]) -> bool {
+        if index + pat.len() > self.len() {
+            return false;
+        }
+        self.bytes()
+            .skip(index)
+            .take(pat.len())
+            .eq(pat.iter().copied())
+    }
+}
+
+impl<C: ?Sized + Chunk> Rope<'static, C> {
+    /// Creates a `Rope` from a static chunk.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let rope = Rope::from_static("constant");
+    /// assert_eq!(rope, "constant");
+    /// ```
+    pub fn from_static(chunk: &'static C) -> Self {
+        Self::from_chunk(chunk)
+    }
+}
+
+// --- Text-specific API ---
+
+impl<'a> Rope<'a> {
+    /// Returns the rope as a single `&'a str` if it is empty or a single
+    /// non-empty chunk.
+    ///
+    /// ```rust
+    /// use unicat::Rope;
+    ///
+    /// let single = Rope::from_slice(&["single"]);
+    /// assert_eq!(single.as_str(), Some("single"));
+    ///
+    /// let multi = Rope::from_slice(&["multi", "ple"]);
+    /// assert_eq!(multi.as_str(), None);
+    /// ```
+    #[inline]
+    pub fn as_str(&self) -> Option<&'a str> {
+        self.as_chunk()
     }
 
     /// Returns the length of the rope measured in the given [`Unit`]
@@ -226,68 +886,6 @@ impl<'a> Rope<'a> {
         Weight::new(self.len_in::<U>(), Byte::length_of(self.len()))
     }
 
-    /// Returns `true` if the rope contains no bytes.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// assert!(Rope::empty().is_empty());
-    /// assert!(Rope::from_slice(&["", ""]).is_empty());
-    /// assert!(!Rope::from_slice(&["a"]).is_empty());
-    /// ```
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.chunks.iter().all(|c| c.is_empty())
-    }
-
-    /// Returns a slice of the underlying `&str` chunks.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let rope = Rope::from_slice(&["foo", "bar"]);
-    /// assert_eq!(rope.chunks(), &["foo", "bar"]);
-    /// ```
-    #[inline]
-    pub fn chunks(&self) -> &[&'a str] {
-        &self.chunks
-    }
-
-    /// Returns the number of chunks composing the rope.
-    #[inline]
-    pub fn num_chunks(&self) -> usize {
-        self.chunks.len()
-    }
-
-    /// Unwraps the rope into its underlying `Vec<&'a str>` of chunks.
-    pub fn into_chunks(self) -> Vec<&'a str> {
-        self.chunks.into_owned()
-    }
-
-    /// If this rope can be represented as a single contiguous `&'a str` slice
-    /// without copying, returns `Some(&'a str)`.
-    ///
-    /// This is `Some` when the rope is empty or composed of exactly one
-    /// non-empty chunk.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let single = Rope::from_slice(&["single"]);
-    /// assert_eq!(single.as_str(), Some("single"));
-    ///
-    /// let multi = Rope::from_slice(&["multi", "ple"]);
-    /// assert_eq!(multi.as_str(), None);
-    /// ```
-    pub fn as_str(&self) -> Option<&'a str> {
-        let mut non_empty = self.chunks.iter().copied().filter(|c| !c.is_empty());
-        match (non_empty.next(), non_empty.next()) {
-            (None, None) => Some(""),
-            (Some(first), None) => Some(first),
-            _ => None,
-        }
-    }
-
     /// Returns `true` if the given byte `index` lies on a UTF-8 code point
     /// boundary within the rope.
     ///
@@ -303,253 +901,7 @@ impl<'a> Rope<'a> {
     /// assert!(rope.is_char_boundary(6)); // end of string
     /// ```
     pub fn is_char_boundary(&self, index: usize) -> bool {
-        let total_len = self.len();
-        if index == 0 || index == total_len {
-            return true;
-        }
-        if index > total_len {
-            return false;
-        }
-
-        let mut offset = 0;
-        for chunk in self.chunks.iter() {
-            let chunk_len = chunk.len();
-            let next_offset = offset + chunk_len;
-            if index < next_offset {
-                return chunk.is_char_boundary(index - offset);
-            } else if index == next_offset {
-                return true;
-            }
-            offset = next_offset;
-        }
-        false
-    }
-
-    /// Returns the byte at the given index, if within bounds.
-    #[inline]
-    pub fn byte_at(&self, index: usize) -> Option<u8> {
-        let mut offset = 0;
-        for chunk in self.chunks.iter() {
-            let chunk_len = chunk.len();
-            if index < offset + chunk_len {
-                return Some(chunk.as_bytes()[index - offset]);
-            }
-            offset += chunk_len;
-        }
-        None
-    }
-
-    /// Returns a sub-rope over the given range, or `None` if the range is out
-    /// of bounds or does not fall on UTF-8 code point boundaries.
-    ///
-    /// Whenever possible, if the range aligns with existing chunk boundaries
-    /// of a borrowed rope, the returned `Rope` remains completely zero-copy
-    /// (`Cow::Borrowed`).
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let rope = Rope::from_slice(&["hello ", "beautiful ", "world!"]);
-    /// assert_eq!(rope.get(6..15), Some(Rope::from_slice(&["beautiful"])));
-    /// assert_eq!(rope.get(0..5), Some(Rope::from_slice(&["hello"])));
-    /// assert_eq!(rope.get(100..200), None);
-    /// ```
-    pub fn get<R>(&self, range: R) -> Option<Rope<'a>>
-    where
-        R: RangeBounds<usize>,
-    {
-        let total_len = self.len();
-        let (start, end) = resolve_range(range, total_len)?;
-
-        if start == end {
-            return Some(Self::empty());
-        }
-
-        if start == 0 && end == total_len {
-            return Some(self.clone());
-        }
-
-        let mut offset = 0;
-        let mut start_chunk = None;
-        let mut end_chunk = None;
-
-        for (i, chunk) in self.chunks.iter().enumerate() {
-            let chunk_len = chunk.len();
-            let next_offset = offset + chunk_len;
-
-            if start_chunk.is_none() && start < next_offset {
-                let start_rel = start - offset;
-                if !chunk.is_char_boundary(start_rel) {
-                    return None;
-                }
-                start_chunk = Some((i, start_rel));
-            }
-
-            if end_chunk.is_none() && end <= next_offset && end > offset {
-                let end_rel = end - offset;
-                if !chunk.is_char_boundary(end_rel) {
-                    return None;
-                }
-                end_chunk = Some((i, end_rel));
-            }
-
-            if start_chunk.is_some() && end_chunk.is_some() {
-                break;
-            }
-
-            offset = next_offset;
-        }
-
-        let (sc_idx, sc_rel) = start_chunk?;
-        let (ec_idx, ec_rel) = end_chunk?;
-
-        if sc_idx == ec_idx {
-            let sub = &self.chunks[sc_idx][sc_rel..ec_rel];
-            if sc_rel == 0
-                && ec_rel == self.chunks[sc_idx].len()
-                && let Cow::Borrowed(b) = self.chunks
-            {
-                return Some(Self {
-                    chunks: Cow::Borrowed(&b[sc_idx..=sc_idx]),
-                });
-            }
-            Some(Self {
-                chunks: Cow::Owned(vec![sub]),
-            })
-        } else {
-            // Check if boundary lines up exactly with whole chunk slices
-            if sc_rel == 0
-                && ec_rel == self.chunks[ec_idx].len()
-                && let Cow::Borrowed(b) = self.chunks
-            {
-                return Some(Self {
-                    chunks: Cow::Borrowed(&b[sc_idx..=ec_idx]),
-                });
-            }
-
-            let mut out = Vec::with_capacity(ec_idx - sc_idx + 1);
-            let first = &self.chunks[sc_idx][sc_rel..];
-            if !first.is_empty() {
-                out.push(first);
-            }
-            for k in (sc_idx + 1)..ec_idx {
-                let mid = self.chunks[k];
-                if !mid.is_empty() {
-                    out.push(mid);
-                }
-            }
-            let last = &self.chunks[ec_idx][..ec_rel];
-            if !last.is_empty() {
-                out.push(last);
-            }
-            Some(Self {
-                chunks: Cow::Owned(out),
-            })
-        }
-    }
-
-    /// Returns a sub-rope over the given range.
-    ///
-    /// # Panics
-    /// Panics if the range is out of bounds or does not begin or end on a UTF-8
-    /// code point boundary.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let rope = Rope::from_slice(&["alpha", "bravo", "charlie"]);
-    /// assert_eq!(rope.slice(5..10), "bravo");
-    /// assert_eq!(rope.slice(..5), "alpha");
-    /// assert_eq!(rope.slice(10..), "charlie");
-    /// ```
-    pub fn slice<R>(&self, range: R) -> Rope<'a>
-    where
-        R: RangeBounds<usize>,
-    {
-        self.get(range)
-            .expect("byte index out of bounds or not a char boundary")
-    }
-
-    /// Divides one rope into two at an index.
-    ///
-    /// The first will contain all bytes from `[0, mid)` (excluding the index
-    /// byte itself) and the second will contain all bytes from `[mid, len)`.
-    ///
-    /// # Panics
-    /// Panics if `mid` is not on a UTF-8 code point boundary, or if it is
-    /// beyond the end of the rope.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let rope = Rope::from_slice(&["hello ", "world"]);
-    /// let (left, right) = rope.split_at(6);
-    /// assert_eq!(left, "hello ");
-    /// assert_eq!(right, "world");
-    /// ```
-    pub fn split_at(&self, mid: usize) -> (Rope<'a>, Rope<'a>) {
-        (self.slice(..mid), self.slice(mid..))
-    }
-
-    /// Appends a string slice to this rope.
-    ///
-    /// Transitions internal storage to an owned vector if currently borrowed.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let mut rope = Rope::from_slice(&["foo"]);
-    /// rope.push_str("bar");
-    /// assert_eq!(rope, "foobar");
-    /// ```
-    pub fn push_str(&mut self, s: &'a str) {
-        if !s.is_empty() {
-            self.chunks.to_mut().push(s);
-        }
-    }
-
-    /// Appends another rope to this rope.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let mut a = Rope::from_slice(&["hello", " "]);
-    /// let b = Rope::from_slice(&["world", "!"]);
-    /// a.push_rope(b);
-    /// assert_eq!(a, "hello world!");
-    /// ```
-    pub fn push_rope(&mut self, other: Rope<'a>) {
-        for chunk in other.into_chunks() {
-            self.push_str(chunk);
-        }
-    }
-
-    /// Clears the rope, removing all chunks.
-    pub fn clear(&mut self) {
-        self.chunks.to_mut().clear();
-    }
-
-    /// Compresses the rope by removing empty chunks.
-    pub fn compact(&mut self) {
-        self.chunks.to_mut().retain(|c| !c.is_empty());
-    }
-
-    /// Returns an iterator over the bytes of the rope.
-    ///
-    /// Supports forward and reverse iteration.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let rope = Rope::from_slice(&["a", "bc"]);
-    /// let bytes: Vec<u8> = rope.bytes().collect();
-    /// assert_eq!(bytes, b"abc");
-    ///
-    /// let rev: Vec<u8> = rope.bytes().rev().collect();
-    /// assert_eq!(rev, b"cba");
-    /// ```
-    pub fn bytes(&self) -> impl DoubleEndedIterator<Item = u8> + '_ {
-        self.chunks.iter().flat_map(|c| c.bytes())
+        self.is_cut(index)
     }
 
     /// Returns an iterator over the characters of the rope.
@@ -592,168 +944,6 @@ impl<'a> Rope<'a> {
         })
     }
 
-    /// Returns an iterator over the lines of the rope as sub-ropes.
-    ///
-    /// Lines are split on `\n` or `\r\n`. The newline terminators are stripped.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let rope = Rope::from_slice(&["first\nsec", "ond\r\nthird"]);
-    /// let lines: Vec<Rope> = rope.lines().collect();
-    /// assert_eq!(lines[0], "first");
-    /// assert_eq!(lines[1], "second");
-    /// assert_eq!(lines[2], "third");
-    /// ```
-    pub fn lines(&self) -> Lines<'a> {
-        Lines {
-            rope: self.clone(),
-            offset: 0,
-        }
-    }
-
-    /// Returns `true` if the rope starts with the given prefix.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let rope = Rope::from_slice(&["hello ", "world"]);
-    /// assert!(rope.starts_with("hello"));
-    /// assert!(rope.starts_with("hello w"));
-    /// assert!(!rope.starts_with("world"));
-    /// ```
-    pub fn starts_with(&self, pat: &str) -> bool {
-        if pat.is_empty() {
-            return true;
-        }
-        if self.len() < pat.len() {
-            return false;
-        }
-        self.get(..pat.len()).is_some_and(|sub| sub == pat)
-    }
-
-    /// Returns `true` if the rope ends with the given suffix.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let rope = Rope::from_slice(&["hello ", "world"]);
-    /// assert!(rope.ends_with("world"));
-    /// assert!(rope.ends_with("o world"));
-    /// assert!(!rope.ends_with("hello"));
-    /// ```
-    pub fn ends_with(&self, pat: &str) -> bool {
-        if pat.is_empty() {
-            return true;
-        }
-        if self.len() < pat.len() {
-            return false;
-        }
-        let start = self.len() - pat.len();
-        self.get(start..).is_some_and(|sub| sub == pat)
-    }
-
-    /// Returns `true` if the given pattern matches a substring of the rope.
-    ///
-    /// Matches across chunk boundaries.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let rope = Rope::from_slice(&["strad", "dling"]);
-    /// assert!(rope.contains("addl"));
-    /// assert!(!rope.contains("missing"));
-    /// ```
-    pub fn contains(&self, pat: &str) -> bool {
-        self.find(pat).is_some()
-    }
-
-    /// Returns the byte index of the first character of the given pattern,
-    /// matching across chunk boundaries.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let rope = Rope::from_slice(&["foo ", "bar ", "baz"]);
-    /// assert_eq!(rope.find("bar"), Some(4));
-    /// assert_eq!(rope.find("o b"), Some(2)); // spans chunk boundary
-    /// assert_eq!(rope.find("qux"), None);
-    /// ```
-    pub fn find(&self, pat: &str) -> Option<usize> {
-        if pat.is_empty() {
-            return Some(0);
-        }
-        if pat.len() > self.len() {
-            return None;
-        }
-        if self.chunks.len() == 1 {
-            return self.chunks[0].find(pat);
-        }
-
-        let first_byte = pat.as_bytes()[0];
-        let mut offset = 0;
-        for chunk in self.chunks.iter() {
-            let mut chunk_pos = 0;
-            while let Some(pos) = chunk.as_bytes()[chunk_pos..]
-                .iter()
-                .position(|&b| b == first_byte)
-            {
-                let abs_idx = offset + chunk_pos + pos;
-                if abs_idx + pat.len() > self.len() {
-                    return None;
-                }
-                if self.is_char_boundary(abs_idx)
-                    && self
-                        .get(abs_idx..abs_idx + pat.len())
-                        .is_some_and(|sub| sub == pat)
-                {
-                    return Some(abs_idx);
-                }
-                chunk_pos += pos + 1;
-                if chunk_pos >= chunk.len() {
-                    break;
-                }
-            }
-            offset += chunk.len();
-        }
-        None
-    }
-
-    /// Returns the byte index for the first character of the last match of the
-    /// pattern in this rope.
-    ///
-    /// ```rust
-    /// use unicat::Rope;
-    ///
-    /// let rope = Rope::from_slice(&["abc", "abc", "abc"]);
-    /// assert_eq!(rope.rfind("bc"), Some(7));
-    /// assert_eq!(rope.rfind("cabc"), Some(5)); // spans chunk boundary
-    /// ```
-    pub fn rfind(&self, pat: &str) -> Option<usize> {
-        if pat.is_empty() {
-            return Some(self.len());
-        }
-        if pat.len() > self.len() {
-            return None;
-        }
-        if self.chunks.len() == 1 {
-            return self.chunks[0].rfind(pat);
-        }
-
-        let first_byte = pat.as_bytes()[0];
-        let max_start = self.len() - pat.len();
-
-        for i in (0..=max_start).rev() {
-            if self.byte_at(i) == Some(first_byte)
-                && self.is_char_boundary(i)
-                && self.get(i..i + pat.len()).is_some_and(|sub| sub == pat)
-            {
-                return Some(i);
-            }
-        }
-        None
-    }
-
     /// Checks that two strings are an ASCII case-insensitive match.
     ///
     /// ```rust
@@ -771,27 +961,20 @@ impl<'a> Rope<'a> {
                 .all(|(a, b)| a.eq_ignore_ascii_case(&b))
     }
 
-    /// Returns a new rope with `self` repeated `n` times.
+    /// Appends a string slice to this rope.
+    ///
+    /// Transitions internal storage to an owned vector if currently borrowed.
     ///
     /// ```rust
     /// use unicat::Rope;
     ///
-    /// let rope = Rope::from_slice(&["a", "b"]);
-    /// let repeated = rope.repeat(3);
-    /// assert_eq!(repeated, "ababab");
+    /// let mut rope = Rope::from_slice(&["foo"]);
+    /// rope.push_str("bar");
+    /// assert_eq!(rope, "foobar");
     /// ```
-    pub fn repeat(&self, n: usize) -> Rope<'a> {
-        if n == 0 || self.is_empty() {
-            return Self::empty();
-        }
-        if n == 1 {
-            return self.clone();
-        }
-        let mut out = Vec::with_capacity(self.chunks.len() * n);
-        for _ in 0..n {
-            out.extend_from_slice(&self.chunks);
-        }
-        Self::from_vec(out)
+    #[inline]
+    pub fn push_str(&mut self, s: &'a str) {
+        self.push(s);
     }
 
     /// Converts the rope into a [`Cow<'a, str>`].
@@ -842,16 +1025,83 @@ impl<'a> Rope<'a> {
     }
 }
 
+// --- Byte-specific API ---
+
+impl<'a> Rope<'a, [u8]> {
+    /// Returns the rope as a single `&'a [u8]` if it is empty or a single
+    /// non-empty chunk.
+    ///
+    /// ```rust
+    /// use unicat::ByteRope;
+    ///
+    /// let single = ByteRope::from_vec(vec![&b"abc"[..]]);
+    /// assert_eq!(single.as_slice(), Some(&b"abc"[..]));
+    ///
+    /// let multi = ByteRope::from_vec(vec![&b"ab"[..], &b"c"[..]]);
+    /// assert_eq!(multi.as_slice(), None);
+    /// ```
+    #[inline]
+    pub fn as_slice(&self) -> Option<&'a [u8]> {
+        self.as_chunk()
+    }
+
+    /// Converts the rope into a [`Cow<'a, [u8]>`].
+    ///
+    /// If the rope consists of a single chunk (or is empty), this borrows with
+    /// zero allocations.
+    ///
+    /// ```rust
+    /// use std::borrow::Cow;
+    /// use unicat::ByteRope;
+    ///
+    /// let single = ByteRope::from_vec(vec![&b"abc"[..]]);
+    /// assert!(matches!(single.to_cow(), Cow::Borrowed(b"abc")));
+    ///
+    /// let multi = ByteRope::from_vec(vec![&b"ab"[..], &b"c"[..]]);
+    /// assert!(matches!(multi.to_cow(), Cow::Owned(_)));
+    /// ```
+    pub fn to_cow(&self) -> Cow<'a, [u8]> {
+        if let Some(slice) = self.as_slice() {
+            Cow::Borrowed(slice)
+        } else {
+            Cow::Owned(self.to_vec())
+        }
+    }
+
+    /// Allocates and returns a single contiguous [`Vec<u8>`] containing the
+    /// entire rope content.
+    ///
+    /// ```rust
+    /// use unicat::ByteRope;
+    ///
+    /// let rope = ByteRope::from_vec(vec![&b"foo"[..], &b"bar"[..]]);
+    /// assert_eq!(rope.to_vec(), b"foobar");
+    /// ```
+    pub fn to_vec(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len());
+        for chunk in self.chunks.iter() {
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    /// Consumes the rope and returns a [`Vec<u8>`].
+    #[inline]
+    pub fn into_vec(self) -> Vec<u8> {
+        self.to_vec()
+    }
+}
+
 // --- Lines iterator ---
 
 /// An iterator over the lines of a [`Rope`] as sub-ropes.
-pub struct Lines<'a> {
-    rope: Rope<'a>,
+pub struct Lines<'a, C: ?Sized + Chunk = str> {
+    rope: Rope<'a, C>,
     offset: usize,
 }
 
-impl<'a> Iterator for Lines<'a> {
-    type Item = Rope<'a>;
+impl<'a, C: ?Sized + Chunk> Iterator for Lines<'a, C> {
+    type Item = Rope<'a, C>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.offset >= self.rope.len() {
@@ -908,6 +1158,26 @@ fn resolve_range<R: RangeBounds<usize>>(range: R, len: usize) -> Option<(usize, 
     }
 }
 
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(haystack.len());
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
 // --- Standard Formatting & Display ---
 
 impl Display for Rope<'_> {
@@ -931,21 +1201,58 @@ impl Debug for Rope<'_> {
     }
 }
 
+/// Byte ropes have no `Display` impl (arbitrary bytes are not text); `Debug`
+/// renders them as an escaped byte-string literal.
+impl Debug for Rope<'_, [u8]> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "b\"")?;
+        for byte in self.bytes() {
+            for esc in std::ascii::escape_default(byte) {
+                write!(f, "{}", esc as char)?;
+            }
+        }
+        write!(f, "\"")
+    }
+}
+
 // --- Equality & Comparisons ---
 
-impl PartialEq for Rope<'_> {
+impl<C: ?Sized + Chunk> PartialEq for Rope<'_, C> {
     fn eq(&self, other: &Self) -> bool {
         if self.len() != other.len() {
             return false;
         }
         if self.chunks.len() == 1 && other.chunks.len() == 1 {
-            return self.chunks[0] == other.chunks[0];
+            return self.chunks[0].as_bytes() == other.chunks[0].as_bytes();
         }
         self.bytes().eq(other.bytes())
     }
 }
 
-impl Eq for Rope<'_> {}
+impl<C: ?Sized + Chunk> Eq for Rope<'_, C> {}
+
+impl<C: ?Sized + Chunk> PartialOrd for Rope<'_, C> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<C: ?Sized + Chunk> Ord for Rope<'_, C> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.bytes().cmp(other.bytes())
+    }
+}
+
+impl<C: ?Sized + Chunk> Hash for Rope<'_, C> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for chunk in self.chunks.iter() {
+            state.write(chunk.as_bytes());
+        }
+        state.write_u8(0xff);
+    }
+}
+
+// --- Text equality ---
 
 impl PartialEq<&str> for Rope<'_> {
     fn eq(&self, other: &&str) -> bool {
@@ -1001,32 +1308,103 @@ impl PartialEq<Rope<'_>> for Cow<'_, str> {
     }
 }
 
-impl PartialOrd for Rope<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+// --- Byte equality ---
+
+impl PartialEq<&[u8]> for Rope<'_, [u8]> {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.eq(*other)
     }
 }
 
-impl Ord for Rope<'_> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.bytes().cmp(other.bytes())
-    }
-}
-
-impl Hash for Rope<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        for chunk in self.chunks.iter() {
-            state.write(chunk.as_bytes());
+impl PartialEq<[u8]> for Rope<'_, [u8]> {
+    fn eq(&self, other: &[u8]) -> bool {
+        if self.len() != other.len() {
+            return false;
         }
-        state.write_u8(0xff);
+        if self.chunks.len() == 1 {
+            return self.chunks[0] == other;
+        }
+        self.bytes().eq(other.iter().copied())
+    }
+}
+
+impl PartialEq<Vec<u8>> for Rope<'_, [u8]> {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.eq(other.as_slice())
+    }
+}
+
+impl PartialEq<Rope<'_, [u8]>> for &[u8] {
+    fn eq(&self, other: &Rope<'_, [u8]>) -> bool {
+        other.eq(*self)
+    }
+}
+
+impl PartialEq<Rope<'_, [u8]>> for [u8] {
+    fn eq(&self, other: &Rope<'_, [u8]>) -> bool {
+        other.eq(self)
+    }
+}
+
+impl PartialEq<Rope<'_, [u8]>> for Vec<u8> {
+    fn eq(&self, other: &Rope<'_, [u8]>) -> bool {
+        other.eq(self.as_slice())
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for Rope<'_, [u8]> {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        self.eq(other.as_slice())
+    }
+}
+
+impl<const N: usize> PartialEq<[u8; N]> for Rope<'_, [u8]> {
+    fn eq(&self, other: &[u8; N]) -> bool {
+        self.eq(other.as_slice())
+    }
+}
+
+impl<const N: usize> PartialEq<Rope<'_, [u8]>> for &[u8; N] {
+    fn eq(&self, other: &Rope<'_, [u8]>) -> bool {
+        other.eq(self.as_slice())
+    }
+}
+
+impl<const N: usize> PartialEq<Rope<'_, [u8]>> for [u8; N] {
+    fn eq(&self, other: &Rope<'_, [u8]>) -> bool {
+        other.eq(self.as_slice())
+    }
+}
+
+impl PartialEq<Cow<'_, [u8]>> for Rope<'_, [u8]> {
+    fn eq(&self, other: &Cow<'_, [u8]>) -> bool {
+        self.eq(other.as_ref())
+    }
+}
+
+impl PartialEq<Rope<'_, [u8]>> for Cow<'_, [u8]> {
+    fn eq(&self, other: &Rope<'_, [u8]>) -> bool {
+        other.eq(self.as_ref())
     }
 }
 
 // --- Conversions & Extensions ---
 
-impl<'a> From<&'a [&'a str]> for Rope<'a> {
-    fn from(slice: &'a [&'a str]) -> Self {
-        Self::from_slice(slice)
+impl<'a, C: ?Sized + Chunk> From<&'a [&'a C]> for Rope<'a, C> {
+    fn from(slice: &'a [&'a C]) -> Self {
+        Self::from_borrowed(slice)
+    }
+}
+
+impl<'a, C: ?Sized + Chunk> From<Vec<&'a C>> for Rope<'a, C> {
+    fn from(vec: Vec<&'a C>) -> Self {
+        Self::from_owned(vec)
+    }
+}
+
+impl<'a, C: ?Sized + Chunk> From<Cow<'a, [&'a C]>> for Rope<'a, C> {
+    fn from(chunks: Cow<'a, [&'a C]>) -> Self {
+        Self { chunks }
     }
 }
 
@@ -1036,33 +1414,27 @@ impl<'a> From<&'a str> for Rope<'a> {
     }
 }
 
-impl<'a> From<Vec<&'a str>> for Rope<'a> {
-    fn from(vec: Vec<&'a str>) -> Self {
-        Self::from_vec(vec)
+impl<'a> From<&'a [u8]> for Rope<'a, [u8]> {
+    fn from(bytes: &'a [u8]) -> Self {
+        Self::from_chunk(bytes)
     }
 }
 
-impl<'a> From<Cow<'a, [&'a str]>> for Rope<'a> {
-    fn from(chunks: Cow<'a, [&'a str]>) -> Self {
-        Self { chunks }
+impl<'a, C: ?Sized + Chunk> FromIterator<&'a C> for Rope<'a, C> {
+    fn from_iter<T: IntoIterator<Item = &'a C>>(iter: T) -> Self {
+        Self::from_owned(iter.into_iter().collect())
     }
 }
 
-impl<'a> FromIterator<&'a str> for Rope<'a> {
-    fn from_iter<T: IntoIterator<Item = &'a str>>(iter: T) -> Self {
-        Self::from_vec(iter.into_iter().collect())
-    }
-}
-
-impl<'a> Extend<&'a str> for Rope<'a> {
-    fn extend<T: IntoIterator<Item = &'a str>>(&mut self, iter: T) {
-        for s in iter {
-            self.push_str(s);
+impl<'a, C: ?Sized + Chunk> Extend<&'a C> for Rope<'a, C> {
+    fn extend<T: IntoIterator<Item = &'a C>>(&mut self, iter: T) {
+        for chunk in iter {
+            self.push(chunk);
         }
     }
 }
 
-// --- Integration: TruncateSubject ---
+// --- Integration: TruncateSubject (text) ---
 
 impl<'a> TruncateSubject<'a> for Rope<'a> {
     type Output = Rope<'a>;
@@ -1109,6 +1481,22 @@ impl<'a> TryToCString for Rope<'a> {
 }
 
 impl<'a> TryIntoCString for Rope<'a> {
+    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
+        self.try_to_cstring()
+    }
+}
+
+impl<'a> TryToCString for Rope<'a, [u8]> {
+    fn try_to_cstring(&self) -> Result<CString, IntoCStringError> {
+        let mut bytes = Vec::with_capacity(self.len());
+        for chunk in self.chunks.iter() {
+            bytes.extend_from_slice(chunk);
+        }
+        CString::new(bytes).map_err(IntoCStringError::from)
+    }
+}
+
+impl<'a> TryIntoCString for Rope<'a, [u8]> {
     fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
         self.try_to_cstring()
     }
@@ -1270,7 +1658,7 @@ mod tests {
         assert_eq!(lines[1], "line 2");
         assert_eq!(lines[2], "line 3");
 
-        let empty = Rope::empty();
+        let empty: Rope = Rope::empty();
         assert_eq!(empty.lines().count(), 0);
 
         let single = Rope::from_chunk("single line");
@@ -1290,6 +1678,7 @@ mod tests {
         assert!(rope.ends_with("world"));
         assert!(rope.ends_with("el world"));
         assert!(!rope.ends_with("cruel"));
+        assert!(!rope.ends_with("a much longer suffix than the rope"));
     }
 
     #[test]
@@ -1393,5 +1782,135 @@ mod tests {
         let rope = Rope::join(["/var", "log", "mirage.log"], "/");
         let cstr = rope.try_into_cstring().expect("valid path");
         assert_eq!(cstr.to_str().unwrap(), "/var/log/mirage.log");
+    }
+
+    // --- ByteRope ---
+
+    #[test]
+    fn test_byte_rope_basics() {
+        let parts: [&[u8]; 3] = [b"foo", b"bar", b"baz"];
+        let rope = ByteRope::from_slice(&parts);
+
+        assert_eq!(rope, b"foobarbaz");
+        assert_eq!(rope.len(), 9);
+        assert_eq!(rope.num_chunks(), 3);
+        assert_eq!(rope.as_slice(), None);
+        assert_eq!(rope.to_vec(), b"foobarbaz");
+        assert_eq!(rope.chunks(), &[&b"foo"[..], &b"bar"[..], &b"baz"[..]]);
+
+        assert_eq!(ByteRope::new().as_slice(), Some(&b""[..]));
+        assert!(ByteRope::new().is_empty());
+    }
+
+    #[test]
+    fn test_byte_rope_slices_everywhere() {
+        let parts: [&[u8]; 2] = [&b"h\xc3"[..], &b"\xa9llo"[..]];
+        let rope = ByteRope::from_slice(&parts);
+
+        // Byte 2 splits the 'é' sequence: text refuses, bytes allow.
+        assert_eq!(rope.slice(0..2).as_slice(), Some(&b"h\xc3"[..]));
+        assert_eq!(rope.slice(2..4).as_slice(), Some(&b"\xa9l"[..]));
+
+        // Chunk-aligned slices stay borrowed
+        let sub = rope.slice(0..2);
+        assert!(matches!(sub.chunks, Cow::Borrowed(_)));
+
+        // And multi-chunk slices gather pieces
+        assert_eq!(rope.slice(1..4).to_vec(), b"\xc3\xa9l");
+
+        // Bytes of the same content differ only at chunk boundaries
+        let text = Rope::from_slice(&["h\u{e9}llo"]);
+        assert_eq!(text.get(0..2), None);
+        assert!(rope.get(0..2).is_some());
+    }
+
+    #[test]
+    fn test_byte_rope_search_and_lines() {
+        let parts: [&[u8]; 3] = [&b"ab_c"[..], &b"de_\x00"[..], &b"fg"[..]];
+        let rope = ByteRope::from_slice(&parts);
+
+        assert_eq!(rope.find(b"cde"), Some(3));
+        assert_eq!(rope.find(b"e_\0"), Some(5));
+        assert_eq!(rope.rfind(b"_"), Some(6));
+        assert!(rope.contains(b"\0f"));
+        assert!(rope.starts_with(b"ab_"));
+        assert!(rope.ends_with(b"fg"));
+        assert!(!rope.starts_with(b"zzz"));
+
+        let lines = ByteRope::from_vec(vec![&b"one\r\n"[..], &b"two"[..]]);
+        let collected: Vec<Vec<u8>> = lines.lines().map(|l| l.to_vec()).collect();
+        assert_eq!(collected, vec![b"one".to_vec(), b"two".to_vec()]);
+    }
+
+    #[test]
+    fn test_byte_rope_join_and_repeat() {
+        let route = ByteRope::join([&b"usr"[..], &b"local"[..], &b"bin"[..]], b"/");
+        assert_eq!(route.to_vec(), b"usr/local/bin");
+        assert_eq!(route.num_chunks(), 5);
+
+        let unit = ByteRope::from_vec(vec![&b"ab"[..], &b"\0\0"[..]]);
+        assert_eq!(unit.repeat(2).to_vec(), b"ab\0\0ab\0\0");
+
+        let mut built = ByteRope::from_vec(vec![&b"a"[..]]);
+        built.push(b"b");
+        built.push_rope(ByteRope::from_vec(vec![&b"c"[..], &b"d"[..]]));
+        assert_eq!(built.to_vec(), b"abcd");
+        built.compact();
+        assert_eq!(built.num_chunks(), 4);
+        built.clear();
+        assert!(built.is_empty());
+    }
+
+    #[test]
+    fn test_byte_rope_equality_hash_and_debug() {
+        use std::collections::hash_map::DefaultHasher;
+
+        fn hash_val<T: Hash>(t: &T) -> u64 {
+            let mut h = DefaultHasher::new();
+            t.hash(&mut h);
+            h.finish()
+        }
+
+        let a = ByteRope::from_vec(vec![&b"hello "[..], &b"world"[..]]);
+        let b = ByteRope::from_vec(vec![&b"hel"[..], &b"lo w"[..], &b"orld"[..]]);
+
+        assert_eq!(a, b);
+        assert_eq!(hash_val(&a), hash_val(&b));
+        assert_eq!(a, b"hello world");
+        assert_eq!(b"hello world", a);
+        assert_eq!(a, b"hello world".to_vec());
+        assert!(a < ByteRope::from_vec(vec![&b"hello world!"[..]]));
+
+        assert_eq!(format!("{a:?}"), "b\"hello world\"");
+        assert_eq!(
+            format!("{:?}", ByteRope::from_vec(vec![&b"\x00\xff\n"[..]])),
+            "b\"\\x00\\xff\\n\""
+        );
+    }
+
+    #[test]
+    fn test_byte_rope_cstring_conversion() {
+        let rope = ByteRope::from_vec(vec![&b"/etc/"[..], &b"passwd"[..]]);
+        let cstr = rope.try_into_cstring().unwrap();
+        assert_eq!(cstr.to_str().unwrap(), "/etc/passwd");
+
+        let bad = ByteRope::from_vec(vec![&b"bad\0"[..], &b"apple"[..]]);
+        assert!(bad.try_to_cstring().is_err());
+        assert!(bad.try_into_cstring().is_err());
+    }
+
+    #[test]
+    fn test_byte_rope_borrow_preservation() {
+        let parts: [&[u8]; 4] = [b"aaa", b"bbb", b"ccc", b"ddd"];
+        let rope = ByteRope::from_slice(&parts);
+
+        let sub = rope.slice(3..9);
+        assert_eq!(sub.to_vec(), b"bbbccc");
+        assert!(matches!(sub.chunks, Cow::Borrowed(_)));
+
+        // Owned storage gathers instead of borrowing
+        let owned = rope.repeat(2);
+        assert!(matches!(owned.chunks, Cow::Owned(_)));
+        assert_eq!(owned.slice(3..9).to_vec(), b"bbbccc");
     }
 }
