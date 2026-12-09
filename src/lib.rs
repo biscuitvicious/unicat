@@ -1,14 +1,13 @@
 //! Unicode-aware strings: measuring, truncating, and `CString` conversion.
 //!
-//! - [`unicode`]: count text in runes, chars, or bytes ([`Length`]), split it
-//!   into runes ([`dissect`]), and measure it ([`weigh`]).
-//! - [`trunc`]: cap text at a [`Truncate`] budget with an [`Overflow`] mark,
-//!   via [`Truncate::curtail_str`], [`Truncate::curtail`],
-//!   [`Truncate::curtail_mut`], or [`Truncate::join_str`].
+//! - [`unicode`]: count text in runes, chars, or bytes ([`Length`]), split it into runes
+//!   ([`dissect`]), and measure it ([`weigh`]).
+//! - [`trunc`]: cap text at a [`Truncate`] budget with an [`Overflow`] mark, via
+//!   [`Truncate::curtail_str`], [`Truncate::curtail`], [`Truncate::curtail_mut`], or
+//!   [`Truncate::join_str`].
 //! - [`ffi`]: fallible `CString` conversions ([`TryIntoCString`]).
-//! - [`rope`]: zero-copy composition and sub-slicing over borrowed chunks
-//!   ([`Rope`] / [`RopeVec`] for `&str`, [`ByteRope`] / [`ByteRopeVec`] for
-//!   `&[u8]`).
+//! - [`rope`]: zero-copy composition and sub-slicing over borrowed chunks ([`Rope`] / [`RopeVec`]
+//!   for `&str`, [`ByteRope`] / [`ByteRopeVec`] for `&[u8]`).
 //!
 //! ```rust
 //! use unicat::{Rope, Truncate, unicode::IntoLength};

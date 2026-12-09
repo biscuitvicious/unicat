@@ -3,16 +3,14 @@
 //! This module provides two complementary types parameterized by chunk kind
 //! (`C = str` by default, or `C = [u8]` for raw bytes):
 //!
-//! - [`Rope<'a, C>`] (and [`ByteRope<'a>`]): a lightweight, [`Copy`], pure
-//!   read-only view over borrowed chunks. Construction from a slice, single
-//!   chunk, or pair, as well as arbitrary sub-slicing ([`Rope::slice`],
-//!   [`Rope::get`], [`Rope::split_at`]) and line iteration ([`Rope::lines`]),
-//!   never allocate on the heap — even when a cut falls inside a chunk.
-//! - [`RopeVec<'a, C>`] (and [`ByteRopeVec<'a>`]): an editable `Vec`-backed
-//!   chunk list (`Vec<&'a C>`) for dynamically assembling borrowed chunks
-//!   ([`RopeVec::push`], [`RopeVec::join`], [`FromIterator`], [`Extend`],
-//!   [`Rope::repeat`]). It still borrows the underlying chunk contents without
-//!   copying them into a contiguous `String` or `Vec<u8>`.
+//! - [`Rope<'a, C>`] (and [`ByteRope<'a>`]): a lightweight, [`Copy`], pure read-only view over
+//!   borrowed chunks. Construction from a slice, single chunk, or pair, as well as arbitrary
+//!   sub-slicing ([`Rope::slice`], [`Rope::get`], [`Rope::split_at`]) and line iteration
+//!   ([`Rope::lines`]), never allocate on the heap — even when a cut falls inside a chunk.
+//! - [`RopeVec<'a, C>`] (and [`ByteRopeVec<'a>`]): an editable `Vec`-backed chunk list (`Vec<&'a
+//!   C>`) for dynamically assembling borrowed chunks ([`RopeVec::push`], [`RopeVec::join`],
+//!   [`FromIterator`], [`Extend`], [`Rope::repeat`]). It still borrows the underlying chunk
+//!   contents without copying them into a contiguous `String` or `Vec<u8>`.
 //!
 //! Read-only APIs can accept `impl Into<Rope<'a, C>>` (or
 //! `impl Into<ByteRope<'a>>`) to seamlessly take a [`Rope`], `&RopeVec`,

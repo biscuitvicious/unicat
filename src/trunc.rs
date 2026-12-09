@@ -309,8 +309,8 @@ impl<U: Unit> Truncate<U> {
     /// ```
     ///
     /// Postcondition:
-    /// - The returned string will have at most the length specified by the
-    ///   truncate's [`Length`], measured in the corresponding unit.
+    /// - The returned string will have at most the length specified by the truncate's [`Length`],
+    ///   measured in the corresponding unit.
     pub fn curtail_str<'a>(&self, subject: &'a str) -> Cow<'a, str> {
         match self.new_state().assume(subject) {
             EnsureTruncate::None => Cow::Borrowed(subject),
@@ -366,8 +366,8 @@ impl<U: Unit> Truncate<U> {
     /// ```
     ///
     /// Postcondition:
-    /// - The returned string will have at most the length specified by the
-    ///   truncate's [`Length`], measured in the corresponding unit.
+    /// - The returned string will have at most the length specified by the truncate's [`Length`],
+    ///   measured in the corresponding unit.
     pub fn curtail(&self, subject: String) -> String {
         let mut subject = subject;
         match self.new_state().assume(&subject) {
@@ -397,9 +397,8 @@ impl<U: Unit> Truncate<U> {
     /// ```
     ///
     /// Postcondition:
-    /// - The returned string will have at most the length specified by the
-    ///   [`Truncate`]'s `max_length`: [`Length`]`<U>`, measured in the
-    ///   corresponding unit.
+    /// - The returned string will have at most the length specified by the [`Truncate`]'s
+    ///   `max_length`: [`Length`]`<U>`, measured in the corresponding unit.
     pub fn curtail_mut<'a>(&self, subject: &'a mut String) -> &'a mut String {
         match self.new_state().assume(subject) {
             EnsureTruncate::None => {}
@@ -431,8 +430,8 @@ impl<U: Unit> Truncate<U> {
     /// ```
     ///
     /// Postconditions:
-    /// - The returned string will have at most the length specified by the
-    ///   truncate's [`Length`], measured in the corresponding unit.
+    /// - The returned string will have at most the length specified by the truncate's [`Length`],
+    ///   measured in the corresponding unit.
     pub fn join_str<'a, I>(self, values: I, delimiter: &'a str) -> String
     where
         I: IntoIterator<Item = &'a str>,
@@ -451,8 +450,8 @@ impl<U: Unit> Truncate<U> {
     /// ```
     ///
     /// Postconditions:
-    /// - The returned rope will have at most the length specified by the
-    ///   truncate's [`Length`], measured in the corresponding unit.
+    /// - The returned rope will have at most the length specified by the truncate's [`Length`],
+    ///   measured in the corresponding unit.
     pub fn join_rope<'a, I>(&self, values: I, delimiter: &'a str) -> RopeVec<'a>
     where
         I: IntoIterator<Item = &'a str>,
