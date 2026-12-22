@@ -62,12 +62,15 @@ use std::{
     fmt::{self, Debug, Display, Formatter},
     hash::{Hash, Hasher},
     iter::FusedIterator,
-    ops::{Bound, RangeBounds},
+    marker::PhantomData,
+    ops::{Bound, Deref, RangeBounds},
+    ptr::NonNull,
+    slice,
 };
 
 use crate::{
     Delimit,
-    ffi::{IntoCStringError, TryIntoCString, TryToCString},
+    ffi::{InteriorNulError, TryIntoCString, TryToCRope, TryToCString},
     trunc::{EnsureTruncate, Truncate, TruncateSubject},
     unicode::{Byte, Length, Unit, Weight},
 };
@@ -118,6 +121,9 @@ pub trait Chunk: sealed::Sealed + 'static {
 
     /// The empty chunk of this kind.
     fn empty() -> &'static Self;
+
+    /// A single NUL byte chunk of this kind (`"\0"` or `b"\0"`).
+    fn nul() -> &'static Self;
 }
 
 impl Chunk for str {
@@ -140,6 +146,11 @@ impl Chunk for str {
     fn empty() -> &'static Self {
         ""
     }
+
+    #[inline]
+    fn nul() -> &'static Self {
+        "\0"
+    }
 }
 
 impl Chunk for [u8] {
@@ -161,6 +172,91 @@ impl Chunk for [u8] {
     #[inline]
     fn empty() -> &'static Self {
         &[]
+    }
+
+    #[inline]
+    fn nul() -> &'static Self {
+        b"\0"
+    }
+}
+
+/// Compact replacement for `&'a [&'a C]` that stores an internal trailing-NUL
+/// flag in the MSB of the slice length, keeping [`Rope`] at 3 fat pointers (48
+/// bytes on 64-bit).
+///
+/// Soundness: any valid Rust slice of `&C` fat pointers occupies at most
+/// `isize::MAX` bytes, so `slice.len() <= isize::MAX / size_of::<&C>()`, which
+/// guarantees the MSB of `len` is always zero.
+struct MidSlice<'a, C: ?Sized + Chunk> {
+    ptr: *const &'a C,
+    len_and_nul: usize,
+    _marker: PhantomData<&'a [&'a C]>,
+}
+
+// Match the Send/Sync bounds of `&'a [&'a C]`.
+unsafe impl<C: ?Sized + Chunk + Sync> Send for MidSlice<'_, C> {}
+unsafe impl<C: ?Sized + Chunk + Sync> Sync for MidSlice<'_, C> {}
+
+impl<C: ?Sized + Chunk> Copy for MidSlice<'_, C> {}
+
+impl<C: ?Sized + Chunk> Clone for MidSlice<'_, C> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, C: ?Sized + Chunk> MidSlice<'a, C> {
+    const NUL_BIT: usize = 1usize << (usize::BITS - 1);
+    const LEN_MASK: usize = !Self::NUL_BIT;
+
+    const EMPTY: Self = Self {
+        ptr: NonNull::dangling().as_ptr(),
+        len_and_nul: 0,
+        _marker: PhantomData,
+    };
+
+    #[inline]
+    const fn from_slice(slice: &'a [&'a C]) -> Self {
+        debug_assert!(slice.len() & Self::NUL_BIT == 0);
+        Self {
+            ptr: slice.as_ptr(),
+            len_and_nul: slice.len(),
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    const fn len(self) -> usize {
+        self.len_and_nul & Self::LEN_MASK
+    }
+
+    #[inline]
+    const fn has_nul(self) -> bool {
+        (self.len_and_nul & Self::NUL_BIT) != 0
+    }
+
+    #[inline]
+    const fn with_nul(self, nul: bool) -> Self {
+        let len_and_nul = if nul {
+            self.len_and_nul | Self::NUL_BIT
+        } else {
+            self.len_and_nul & Self::LEN_MASK
+        };
+        Self {
+            ptr: self.ptr,
+            len_and_nul,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    const fn as_slice(self) -> &'a [&'a C] {
+        // SAFETY: `ptr` comes from either a valid `&'a [&'a C]` or
+        // `NonNull::dangling()` (with len == 0), and `len()` strips the MSB
+        // flag to recover the original slice length. Lifetime and covariance
+        // are tied to `'a` via `_marker`.
+        unsafe { slice::from_raw_parts(self.ptr, self.len()) }
     }
 }
 
@@ -195,7 +291,7 @@ impl Chunk for [u8] {
 pub struct Rope<'a, C: ?Sized + Chunk = str> {
     // Invariant: `head` and `tail`, when `Some`, are always non-empty.
     head: Option<&'a C>,
-    mid: &'a [&'a C],
+    mid: MidSlice<'a, C>,
     tail: Option<&'a C>,
 }
 
@@ -231,6 +327,7 @@ pub struct Chunks<'a, C: ?Sized + Chunk = str> {
     head: Option<&'a C>,
     mid: &'a [&'a C],
     tail: Option<&'a C>,
+    nul: bool,
 }
 
 impl<'a, C: ?Sized + Chunk> Copy for Chunks<'a, C> {}
@@ -260,12 +357,22 @@ impl<'a, C: ?Sized + Chunk> Iterator for Chunks<'a, C> {
             self.mid = rest;
             return Some(first);
         }
-        self.tail.take()
+        if let Some(t) = self.tail.take() {
+            return Some(t);
+        }
+        if self.nul {
+            self.nul = false;
+            return Some(C::nul());
+        }
+        None
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.head.is_some() as usize + self.mid.len() + self.tail.is_some() as usize;
+        let len = self.head.is_some() as usize
+            + self.mid.len()
+            + self.tail.is_some() as usize
+            + self.nul as usize;
         (len, Some(len))
     }
 }
@@ -273,6 +380,10 @@ impl<'a, C: ?Sized + Chunk> Iterator for Chunks<'a, C> {
 impl<'a, C: ?Sized + Chunk> DoubleEndedIterator for Chunks<'a, C> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
+        if self.nul {
+            self.nul = false;
+            return Some(C::nul());
+        }
         if let Some(t) = self.tail.take() {
             return Some(t);
         }
@@ -316,7 +427,7 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
     pub const fn new() -> Self {
         Self {
             head: None,
-            mid: &[],
+            mid: MidSlice::EMPTY,
             tail: None,
         }
     }
@@ -343,7 +454,7 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
     pub const fn from_slice(chunks: &'a [&'a C]) -> Self {
         Self {
             head: None,
-            mid: chunks,
+            mid: MidSlice::from_slice(chunks),
             tail: None,
         }
     }
@@ -364,7 +475,7 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
         } else {
             Self {
                 head: Some(chunk),
-                mid: &[],
+                mid: MidSlice::EMPTY,
                 tail: None,
             }
         }
@@ -389,9 +500,32 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
             (false, true) => Self::from_chunk(first),
             (false, false) => Self {
                 head: Some(first),
-                mid: &[],
+                mid: MidSlice::EMPTY,
                 tail: Some(second),
             },
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn has_nul(&self) -> bool {
+        self.mid.has_nul()
+    }
+
+    #[inline]
+    pub(crate) const fn with_nul(self) -> Self {
+        Self {
+            head: self.head,
+            mid: self.mid.with_nul(true),
+            tail: self.tail,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn without_nul(self) -> Self {
+        Self {
+            head: self.head,
+            mid: self.mid.with_nul(false),
+            tail: self.tail,
         }
     }
 
@@ -419,7 +553,10 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
     /// ```
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.head.is_none() && self.tail.is_none() && self.mid.iter().all(|c| c.is_empty())
+        !self.has_nul()
+            && self.head.is_none()
+            && self.tail.is_none()
+            && self.mid.as_slice().iter().all(|c| c.is_empty())
     }
 
     /// Returns an iterator over the underlying chunks.
@@ -435,15 +572,19 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
     pub const fn chunks(&self) -> Chunks<'a, C> {
         Chunks {
             head: self.head,
-            mid: self.mid,
+            mid: self.mid.as_slice(),
             tail: self.tail,
+            nul: self.has_nul(),
         }
     }
 
     /// Returns the number of chunks composing the rope.
     #[inline]
     pub const fn num_chunks(&self) -> usize {
-        self.head.is_some() as usize + self.mid.len() + self.tail.is_some() as usize
+        self.head.is_some() as usize
+            + self.mid.len()
+            + self.tail.is_some() as usize
+            + self.has_nul() as usize
     }
 
     /// If this rope directly borrows a contiguous slice of chunks with no
@@ -460,8 +601,8 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
     /// ```
     #[inline]
     pub const fn as_chunk_slice(&self) -> Option<&'a [&'a C]> {
-        if self.head.is_none() && self.tail.is_none() {
-            Some(self.mid)
+        if !self.has_nul() && self.head.is_none() && self.tail.is_none() {
+            Some(self.mid.as_slice())
         } else {
             None
         }
@@ -470,8 +611,11 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
     /// Returns the single chunk if the rope has structurally one slot (O(1)).
     #[inline]
     fn single_chunk(&self) -> Option<&'a C> {
-        match (self.head, self.mid, self.tail) {
-            (Some(c), &[], None) | (None, &[c], None) | (None, &[], Some(c)) => Some(c),
+        match (self.head, self.mid.as_slice(), self.tail, self.has_nul()) {
+            (Some(c), &[], None, false)
+            | (None, &[c], None, false)
+            | (None, &[], Some(c), false) => Some(c),
+            (None, &[], None, true) => Some(C::nul()),
             _ => None,
         }
     }
@@ -571,6 +715,20 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
             return Some(*self);
         }
 
+        if self.has_nul() {
+            let body_len = total_len - 1;
+            if start == body_len && end == total_len {
+                return Some(Self::from_chunk(C::nul()));
+            }
+            let body = self.without_nul();
+            return if end <= body_len {
+                body.get(start..end)
+            } else {
+                body.get(start..body_len).map(Self::with_nul)
+            };
+        }
+
+        let mid = self.mid.as_slice();
         let mut offset = 0;
         let mut start_pos: Option<(ChunkLoc, usize, &'a C)> = None;
         let mut end_pos: Option<(ChunkLoc, usize, &'a C)> = None;
@@ -604,7 +762,7 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
             done = visit(ChunkLoc::Head, h)?;
         }
         if !done {
-            for (i, &chunk) in self.mid.iter().enumerate() {
+            for (i, &chunk) in mid.iter().enumerate() {
                 if visit(ChunkLoc::Mid(i), chunk)? {
                     done = true;
                     break;
@@ -623,7 +781,7 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
                 && s_rel == 0
                 && e_rel == s_chunk.len()
             {
-                return Some(Self::from_slice(&self.mid[i..=i]));
+                return Some(Self::from_slice(&mid[i..=i]));
             }
             return Some(Self::from_chunk(s_chunk.sub(s_rel, e_rel)));
         }
@@ -631,7 +789,7 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
         let out = match (s_loc, e_loc) {
             (ChunkLoc::Head, ChunkLoc::Tail) => Self {
                 head: Some(s_chunk.sub(s_rel, s_chunk.len())),
-                mid: self.mid,
+                mid: MidSlice::from_slice(mid),
                 tail: Some(e_chunk.sub(0, e_rel)),
             },
             (ChunkLoc::Head, ChunkLoc::Mid(ei)) => {
@@ -639,13 +797,13 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
                 if e_rel == e_chunk.len() {
                     Self {
                         head,
-                        mid: &self.mid[..=ei],
+                        mid: MidSlice::from_slice(&mid[..=ei]),
                         tail: None,
                     }
                 } else {
                     Self {
                         head,
-                        mid: &self.mid[..ei],
+                        mid: MidSlice::from_slice(&mid[..ei]),
                         tail: Some(e_chunk.sub(0, e_rel)),
                     }
                 }
@@ -655,13 +813,13 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
                 if s_rel == 0 {
                     Self {
                         head: None,
-                        mid: &self.mid[si..],
+                        mid: MidSlice::from_slice(&mid[si..]),
                         tail,
                     }
                 } else {
                     Self {
                         head: Some(s_chunk.sub(s_rel, s_chunk.len())),
-                        mid: &self.mid[si + 1..],
+                        mid: MidSlice::from_slice(&mid[si + 1..]),
                         tail,
                     }
                 }
@@ -679,7 +837,7 @@ impl<'a, C: ?Sized + Chunk> Rope<'a, C> {
                 };
                 Self {
                     head,
-                    mid: &self.mid[mid_start..mid_end],
+                    mid: MidSlice::from_slice(&mid[mid_start..mid_end]),
                     tail,
                 }
             }
@@ -2280,68 +2438,244 @@ impl<'a> TruncateSubject<'a> for RopeVec<'a> {
 }
 
 // ============================================================================
-// Integration: CString Conversion
+// CRope: NUL-terminated ByteRope view with no interior NUL bytes
+// ============================================================================
+
+/// A read-only, [`Copy`], zero-allocation view over borrowed byte chunks
+/// guaranteed to contain no interior NUL bytes, with an implicit trailing
+/// `\0` terminator.
+///
+/// Backed by [`ByteRope`] rather than text [`Rope`] to match C strings
+/// (`CStr`/`CString`) and Unix paths/`OsStr`, which may contain arbitrary
+/// non-UTF-8 bytes.
+///
+/// Because `CRope` dereferences to [`ByteRope`] and implements
+/// `Into<ByteRope>`, it can be passed transparently anywhere a `ByteRope` is
+/// expected (including scatter/gather writers such as `write_rope`). Methods
+/// like [`ByteRope::len`] and [`ByteRope::chunks`] include the trailing
+/// `b"\0"`.
+///
+/// ```rust
+/// use unicat::{ByteRope, CRope};
+///
+/// let crope = CRope::try_from_bytes(b"hello").unwrap();
+/// assert_eq!(crope.len(), 6);
+/// assert_eq!(
+///     crope.chunks().collect::<Vec<_>>(),
+///     vec![&b"hello"[..], &b"\0"[..]]
+/// );
+/// assert_eq!(crope.as_body().to_vec(), b"hello");
+///
+/// let parts: [&[u8]; 3] = [b"/tmp", b"/", b"file"];
+/// let joined = CRope::try_from_chunks(&parts).unwrap();
+/// let as_rope: ByteRope<'_> = joined.into();
+/// assert_eq!(as_rope.to_vec(), b"/tmp/file\0");
+/// ```
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CRope<'a>(ByteRope<'a>);
+
+impl<'a> CRope<'a> {
+    /// Validates that `rope` contains no NUL bytes and wraps it with an
+    /// implicit trailing `\0`.
+    ///
+    /// Never allocates on the happy path; allocates only when constructing
+    /// [`InteriorNulError`].
+    ///
+    /// # Errors
+    /// Returns [`InteriorNulError`] if any chunk yielded by `rope` (including
+    /// an already-present trailing `\0`) contains a zero byte.
+    pub fn try_new(rope: impl Into<ByteRope<'a>>) -> Result<Self, InteriorNulError> {
+        let body = rope.into();
+        if let Some(position) = find_nul_byte(body) {
+            return Err(InteriorNulError {
+                position,
+                bytes: body.to_vec(),
+            });
+        }
+        Ok(Self(body.with_nul()))
+    }
+
+    /// Validates that `rope` contains no NUL bytes and wraps it with an
+    /// implicit trailing `\0`, panicking on failure.
+    ///
+    /// # Panics
+    /// Panics if `rope` contains a NUL byte.
+    #[inline]
+    pub fn new(rope: impl Into<ByteRope<'a>>) -> Self {
+        Self::try_new(rope).unwrap_or_else(|e| panic!("{}", e))
+    }
+
+    /// Validates a single byte slice and wraps it with an implicit trailing `\0`.
+    ///
+    /// # Errors
+    /// Returns [`InteriorNulError`] if `bytes` contains a zero byte.
+    #[inline]
+    pub fn try_from_bytes(bytes: &'a [u8]) -> Result<Self, InteriorNulError> {
+        Self::try_new(ByteRope::from_chunk(bytes))
+    }
+
+    /// Validates a single byte slice and wraps it with an implicit trailing
+    /// `\0`, panicking on failure.
+    ///
+    /// # Panics
+    /// Panics if `bytes` contains a zero byte.
+    #[inline]
+    pub fn from_bytes(bytes: &'a [u8]) -> Self {
+        Self::try_from_bytes(bytes).unwrap_or_else(|e| panic!("{}", e))
+    }
+
+    /// Validates a slice of byte chunks and wraps them with an implicit
+    /// trailing `\0`.
+    ///
+    /// # Errors
+    /// Returns [`InteriorNulError`] if any chunk contains a zero byte.
+    #[inline]
+    pub fn try_from_chunks(chunks: &'a [&'a [u8]]) -> Result<Self, InteriorNulError> {
+        Self::try_new(ByteRope::from_slice(chunks))
+    }
+
+    /// Validates a slice of byte chunks and wraps them with an implicit
+    /// trailing `\0`, panicking on failure.
+    ///
+    /// # Panics
+    /// Panics if any chunk contains a zero byte.
+    #[inline]
+    pub fn from_chunks(chunks: &'a [&'a [u8]]) -> Self {
+        Self::try_from_chunks(chunks).unwrap_or_else(|e| panic!("{}", e))
+    }
+
+    /// Returns the underlying [`ByteRope`] including the trailing `\0`.
+    #[inline]
+    pub const fn as_rope(&self) -> ByteRope<'a> {
+        self.0
+    }
+
+    /// Returns a [`ByteRope`] view over the body bytes *without* the trailing
+    /// `\0`.
+    #[inline]
+    pub const fn as_body(&self) -> ByteRope<'a> {
+        self.0.without_nul()
+    }
+}
+
+fn find_nul_byte(rope: ByteRope<'_>) -> Option<usize> {
+    let mut offset = 0;
+    for chunk in rope.chunks() {
+        if let Some(rel) = chunk.iter().position(|&b| b == 0) {
+            return Some(offset + rel);
+        }
+        offset += chunk.len();
+    }
+    None
+}
+
+impl<'a> Deref for CRope<'a> {
+    type Target = ByteRope<'a>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Debug for CRope<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("CRope").field(&self.0).finish()
+    }
+}
+
+impl<'a> From<CRope<'a>> for ByteRope<'a> {
+    #[inline]
+    fn from(crope: CRope<'a>) -> Self {
+        crope.0
+    }
+}
+
+impl<'b, 'a: 'b> From<&'b CRope<'a>> for ByteRope<'b> {
+    #[inline]
+    fn from(crope: &'b CRope<'a>) -> Self {
+        crope.0
+    }
+}
+
+// ============================================================================
+// Integration: CString & CRope Conversion
 // ============================================================================
 
 impl TryToCString for Rope<'_> {
-    fn try_to_cstring(&self) -> Result<CString, IntoCStringError> {
+    fn try_to_cstring(&self) -> Result<CString, InteriorNulError> {
         let mut bytes = Vec::with_capacity(self.len());
         for chunk in self.chunks() {
             bytes.extend_from_slice(chunk.as_bytes());
         }
-        CString::new(bytes).map_err(IntoCStringError::from)
+        CString::new(bytes).map_err(InteriorNulError::from)
     }
 }
 
 impl TryIntoCString for Rope<'_> {
     #[inline]
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
         self.try_to_cstring()
     }
 }
 
 impl TryToCString for Rope<'_, [u8]> {
-    fn try_to_cstring(&self) -> Result<CString, IntoCStringError> {
+    fn try_to_cstring(&self) -> Result<CString, InteriorNulError> {
         let mut bytes = Vec::with_capacity(self.len());
         for chunk in self.chunks() {
             bytes.extend_from_slice(chunk);
         }
-        CString::new(bytes).map_err(IntoCStringError::from)
+        CString::new(bytes).map_err(InteriorNulError::from)
     }
 }
 
 impl TryIntoCString for Rope<'_, [u8]> {
     #[inline]
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
         self.try_to_cstring()
     }
 }
 
 impl TryToCString for RopeVec<'_> {
     #[inline]
-    fn try_to_cstring(&self) -> Result<CString, IntoCStringError> {
+    fn try_to_cstring(&self) -> Result<CString, InteriorNulError> {
         self.as_rope().try_to_cstring()
     }
 }
 
 impl TryIntoCString for RopeVec<'_> {
     #[inline]
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
         self.try_to_cstring()
     }
 }
 
 impl TryToCString for RopeVec<'_, [u8]> {
     #[inline]
-    fn try_to_cstring(&self) -> Result<CString, IntoCStringError> {
+    fn try_to_cstring(&self) -> Result<CString, InteriorNulError> {
         self.as_rope().try_to_cstring()
     }
 }
 
 impl TryIntoCString for RopeVec<'_, [u8]> {
     #[inline]
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
         self.try_to_cstring()
+    }
+}
+
+impl TryToCRope for Rope<'_, [u8]> {
+    #[inline]
+    fn try_to_crope(&self) -> Result<CRope<'_>, InteriorNulError> {
+        CRope::try_new(*self)
+    }
+}
+
+impl TryToCRope for RopeVec<'_, [u8]> {
+    #[inline]
+    fn try_to_crope(&self) -> Result<CRope<'_>, InteriorNulError> {
+        CRope::try_new(self.as_rope())
     }
 }
 
@@ -2973,5 +3307,129 @@ mod tests {
         assert_eq!(gather(&parts[..]), b"foo/bar");
         assert_eq!(gather(b"raw"), b"raw");
         assert_eq!(gather(&b"slice"[..]), b"slice");
+    }
+
+    #[test]
+    fn test_crope_layout_send_sync_and_covariance() {
+        fn assert_send_sync<T: Send + Sync + Copy>() {}
+        assert_send_sync::<Rope<'_>>();
+        assert_send_sync::<ByteRope<'_>>();
+        assert_send_sync::<CRope<'_>>();
+
+        assert_eq!(
+            std::mem::size_of::<CRope<'_>>(),
+            3 * std::mem::size_of::<&[u8]>()
+        );
+
+        // Covariance: `'static` coerces to a shorter local lifetime.
+        fn shrink<'a>(r: CRope<'static>) -> CRope<'a> {
+            r
+        }
+        let s: CRope<'static> = CRope::from_bytes(b"static");
+        let local = shrink(s);
+        assert_eq!(local.to_vec(), b"static\0");
+    }
+
+    #[test]
+    fn test_crope_basics_and_as_body() {
+        let crope = CRope::try_from_bytes(b"hello").unwrap();
+        assert!(!crope.is_empty());
+        assert_eq!(crope.len(), 6);
+        assert_eq!(crope.num_chunks(), 2);
+        assert_eq!(
+            crope.chunks().collect::<Vec<_>>(),
+            vec![&b"hello"[..], &b"\0"[..]]
+        );
+        assert_eq!(
+            crope.chunks().rev().collect::<Vec<_>>(),
+            vec![&b"\0"[..], &b"hello"[..]]
+        );
+        assert_eq!(crope.chunks().len(), 2);
+        assert_eq!(crope.as_chunk_slice(), None);
+        assert_eq!(crope.as_slice(), None);
+
+        let body = crope.as_body();
+        assert_eq!(body.len(), 5);
+        assert_eq!(body.to_vec(), b"hello");
+        assert_eq!(body.as_slice(), Some(&b"hello"[..]));
+
+        // Transparent Into<ByteRope> and Deref.
+        let as_rope: ByteRope<'_> = crope.into();
+        assert_eq!(as_rope.to_vec(), b"hello\0");
+        let via_ref: ByteRope<'_> = (&crope).into();
+        assert_eq!(via_ref.to_vec(), b"hello\0");
+    }
+
+    #[test]
+    fn test_crope_empty_input() {
+        let empty = CRope::try_from_bytes(b"").unwrap();
+        assert!(!empty.is_empty());
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty.num_chunks(), 1);
+        assert_eq!(empty.chunks().collect::<Vec<_>>(), vec![&b"\0"[..]]);
+        assert_eq!(empty.chunks().rev().collect::<Vec<_>>(), vec![&b"\0"[..]]);
+        assert_eq!(empty.as_slice(), Some(&b"\0"[..]));
+        assert_eq!(empty.as_chunk_slice(), None);
+        assert!(empty.as_body().is_empty());
+        assert_eq!(empty.get(0..0).unwrap().to_vec(), b"");
+        assert_eq!(empty.get(0..1).unwrap().to_vec(), b"\0");
+        assert_eq!(empty.get(1..1).unwrap().to_vec(), b"");
+        assert_eq!(empty.get(0..2), None);
+    }
+
+    #[test]
+    fn test_crope_multi_chunk_and_pair_with_head_and_tail() {
+        // Pair already uses both `head` and `tail`; MSB flag adds `\0` with no alloc.
+        let pair = ByteRope::from_pair(b"foo", b"bar");
+        let crope = CRope::try_new(pair).unwrap();
+        assert_eq!(crope.num_chunks(), 3);
+        assert_eq!(crope.len(), 7);
+        assert_eq!(
+            crope.chunks().collect::<Vec<_>>(),
+            vec![&b"foo"[..], &b"bar"[..], &b"\0"[..]]
+        );
+        assert_eq!(
+            crope.chunks().rev().collect::<Vec<_>>(),
+            vec![&b"\0"[..], &b"bar"[..], &b"foo"[..]]
+        );
+
+        let parts: [&[u8]; 3] = [b"/tmp", b"/", b"file"];
+        let joined = CRope::try_from_chunks(&parts).unwrap();
+        assert_eq!(joined.num_chunks(), 4);
+        assert_eq!(joined.len(), 10);
+        assert_eq!(joined.to_vec(), b"/tmp/file\0");
+        assert_eq!(joined.as_body().as_chunk_slice(), Some(&parts[..]));
+        assert_eq!(joined.as_chunk_slice(), None);
+
+        // Slicing across and up to the trailing NUL.
+        assert_eq!(joined.slice(0..4).to_vec(), b"/tmp");
+        assert_eq!(joined.slice(5..9).to_vec(), b"file");
+        assert_eq!(joined.slice(5..).to_vec(), b"file\0");
+        assert_eq!(joined.slice(9..).to_vec(), b"\0");
+        assert_eq!(joined.slice(9..).as_slice(), Some(&b"\0"[..]));
+        assert_eq!(joined.slice(10..).to_vec(), b"");
+        let (left, right) = joined.split_at(5);
+        assert_eq!(left.to_vec(), b"/tmp/");
+        assert_eq!(right.to_vec(), b"file\0");
+    }
+
+    #[test]
+    fn test_crope_rejects_interior_and_double_nul() {
+        let parts: [&[u8]; 3] = [b"ab", b"c\0d", b"ef"];
+        let err = CRope::try_from_chunks(&parts).unwrap_err();
+        assert_eq!(err.position, 3);
+        assert_eq!(err.bytes, b"abc\0def");
+
+        // Passing an already-terminated CRope (via ByteRope) must be rejected.
+        let existing = CRope::from_bytes(b"hello");
+        let err = CRope::try_new(existing.as_rope()).unwrap_err();
+        assert_eq!(err.position, 5);
+        assert_eq!(err.bytes, b"hello\0");
+
+        // ByteRope / ByteRopeVec TryToCRope integration.
+        let vec = ByteRopeVec::from_slice(&[&b"a"[..], &b"b"[..]]);
+        assert_eq!(vec.try_to_crope().unwrap().to_vec(), b"ab\0");
+        let body = ByteRope::from_pair(b"x", b"y");
+        assert_eq!(body.try_to_crope().unwrap().to_vec(), b"xy\0");
     }
 }

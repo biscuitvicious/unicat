@@ -16,6 +16,8 @@ use std::{
     str,
 };
 
+use crate::rope::CRope;
+
 // --- Core Traits ---
 
 /// Base trait for fallible conversion into a [`CString`] by consuming `self`.
@@ -23,8 +25,8 @@ pub trait TryIntoCString: Sized {
     /// Attempts to convert `self` into a [`CString`].
     ///
     /// # Errors
-    /// Returns [`IntoCStringError`] if the input contains a null byte.
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError>;
+    /// Returns [`InteriorNulError`] if the input contains a null byte.
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError>;
 }
 
 /// Extension trait providing convenience methods for [`TryIntoCString`].
@@ -48,8 +50,8 @@ pub trait TryToCString {
     /// Attempts to convert `&self` into a [`CString`].
     ///
     /// # Errors
-    /// Returns [`IntoCStringError`] if the data contains a null byte.
-    fn try_to_cstring(&self) -> Result<CString, IntoCStringError>;
+    /// Returns [`InteriorNulError`] if the data contains a null byte.
+    fn try_to_cstring(&self) -> Result<CString, InteriorNulError>;
 }
 
 /// Blanket implementation: if `&T` can be converted to [`CString`], then `T`
@@ -58,7 +60,7 @@ impl<T: ?Sized> TryToCString for T
 where
     for<'a> &'a T: TryIntoCString,
 {
-    fn try_to_cstring(&self) -> Result<CString, IntoCStringError> {
+    fn try_to_cstring(&self) -> Result<CString, InteriorNulError> {
         self.try_into_cstring()
     }
 }
@@ -84,9 +86,9 @@ pub trait TryIntoCStrings: Sized {
     /// Attempts to convert all items in `self` into [`CString`]s.
     ///
     /// # Errors
-    /// Returns [`IntoCStringError`] if any item contains a null byte. The error
+    /// Returns [`InteriorNulError`] if any item contains a null byte. The error
     /// will correspond to the first failure encountered.
-    fn try_into_cstrings(self) -> Result<Vec<CString>, IntoCStringError>;
+    fn try_into_cstrings(self) -> Result<Vec<CString>, InteriorNulError>;
 }
 
 /// Extension trait providing convenience methods for [`TryIntoCStrings`].
@@ -106,19 +108,46 @@ pub trait IntoCStrings: TryIntoCStrings {
 
 impl<T: TryIntoCStrings> IntoCStrings for T {}
 
+/// Base trait for fallible, zero-allocation conversion into a NUL-terminated
+/// [`CRope`] by borrowing `self`.
+pub trait TryToCRope {
+    /// Attempts to view `&self` as a NUL-terminated [`CRope`] without allocating.
+    ///
+    /// # Errors
+    /// Returns [`InteriorNulError`] if the data contains an interior null byte.
+    fn try_to_crope(&self) -> Result<CRope<'_>, InteriorNulError>;
+}
+
+/// Extension trait providing panicking convenience conversion into [`CRope`].
+///
+/// This trait is automatically implemented for any type that implements
+/// [`TryToCRope`].
+pub trait ToCRope: TryToCRope {
+    /// Views `&self` as a NUL-terminated [`CRope`], panicking if the data
+    /// contains an interior null byte.
+    ///
+    /// # Panics
+    /// Panics if the data contains an interior null byte.
+    fn to_crope(&self) -> CRope<'_> {
+        self.try_to_crope().unwrap_or_else(|e| panic!("{}", e))
+    }
+}
+
+impl<T: TryToCRope + ?Sized> ToCRope for T {}
+
 // --- Error & Result Extensions ---
 
-/// Error returned when a conversion to [`CString`] fails due to an interior
-/// null byte.
+/// Error returned when a conversion to [`CString`] or [`CRope`] fails due to an
+/// interior null byte.
 #[derive(Debug, thiserror::Error)]
-pub struct IntoCStringError {
+pub struct InteriorNulError {
     /// The position of the first null byte found.
     pub position: usize,
     /// The original bytes that caused the error.
     pub bytes: Vec<u8>,
 }
 
-impl Display for IntoCStringError {
+impl Display for InteriorNulError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -129,7 +158,7 @@ impl Display for IntoCStringError {
     }
 }
 
-impl From<NulError> for IntoCStringError {
+impl From<NulError> for InteriorNulError {
     fn from(e: NulError) -> Self {
         Self {
             position: e.nul_position(),
@@ -138,7 +167,7 @@ impl From<NulError> for IntoCStringError {
     }
 }
 
-/// Extension trait for `Result<T, IntoCStringError>` to provide fluent error
+/// Extension trait for `Result<T, InteriorNulError>` to provide fluent error
 /// mapping.
 ///
 /// This allows for ergonomic conversion between string types and C-compatible
@@ -160,7 +189,7 @@ pub trait CStringResultExt<T> {
     fn io(self) -> io::Result<T>;
 }
 
-impl<T> CStringResultExt<T> for Result<T, IntoCStringError> {
+impl<T> CStringResultExt<T> for Result<T, InteriorNulError> {
     fn nix(self) -> nix::Result<T> {
         self.map_err(|_| nix::errno::Errno::EINVAL)
     }
@@ -173,86 +202,86 @@ impl<T> CStringResultExt<T> for Result<T, IntoCStringError> {
 // --- Implementations ---
 
 impl TryIntoCString for String {
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
-        CString::new(self).map_err(IntoCStringError::from)
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
+        CString::new(self).map_err(InteriorNulError::from)
     }
 }
 
 impl TryIntoCString for &String {
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
         self.as_str().try_into_cstring()
     }
 }
 
 impl TryIntoCString for &str {
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
-        CString::new(self).map_err(IntoCStringError::from)
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
+        CString::new(self).map_err(InteriorNulError::from)
     }
 }
 
 impl TryIntoCString for Vec<u8> {
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
-        CString::new(self).map_err(IntoCStringError::from)
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
+        CString::new(self).map_err(InteriorNulError::from)
     }
 }
 
 impl TryIntoCString for &Vec<u8> {
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
         self.as_slice().try_into_cstring()
     }
 }
 
 impl TryIntoCString for &[u8] {
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
-        CString::new(self).map_err(IntoCStringError::from)
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
+        CString::new(self).map_err(InteriorNulError::from)
     }
 }
 
 impl TryIntoCString for PathBuf {
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
-        CString::new(self.into_os_string().into_encoded_bytes()).map_err(IntoCStringError::from)
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
+        CString::new(self.into_os_string().into_encoded_bytes()).map_err(InteriorNulError::from)
     }
 }
 
 impl TryIntoCString for &PathBuf {
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
         self.as_path().try_into_cstring()
     }
 }
 
 impl TryIntoCString for &Path {
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
-        CString::new(self.as_os_str().as_bytes()).map_err(IntoCStringError::from)
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
+        CString::new(self.as_os_str().as_bytes()).map_err(InteriorNulError::from)
     }
 }
 
 impl TryIntoCString for OsString {
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
-        CString::new(self.as_os_str().as_bytes()).map_err(IntoCStringError::from)
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
+        CString::new(self.as_os_str().as_bytes()).map_err(InteriorNulError::from)
     }
 }
 
 impl TryIntoCString for &OsStr {
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
-        CString::new(self.as_bytes()).map_err(IntoCStringError::from)
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
+        CString::new(self.as_bytes()).map_err(InteriorNulError::from)
     }
 }
 
 impl TryIntoCString for &OsString {
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
         self.as_os_str().try_into_cstring()
     }
 }
 
 impl<'a> TryIntoCString for Cow<'a, [u8]> {
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
-        CString::new(self.into_owned()).map_err(IntoCStringError::from)
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
+        CString::new(self.into_owned()).map_err(InteriorNulError::from)
     }
 }
 
 impl<'a> TryIntoCString for Cow<'a, str> {
-    fn try_into_cstring(self) -> Result<CString, IntoCStringError> {
-        CString::new(self.into_owned()).map_err(IntoCStringError::from)
+    fn try_into_cstring(self) -> Result<CString, InteriorNulError> {
+        CString::new(self.into_owned()).map_err(InteriorNulError::from)
     }
 }
 
@@ -261,8 +290,87 @@ where
     I: IntoIterator<Item = T>,
     T: TryIntoCString,
 {
-    fn try_into_cstrings(self) -> Result<Vec<CString>, IntoCStringError> {
+    fn try_into_cstrings(self) -> Result<Vec<CString>, InteriorNulError> {
         self.into_iter().map(|s| s.try_into_cstring()).collect()
+    }
+}
+
+// --- TryToCRope Implementations ---
+
+impl TryToCRope for str {
+    #[inline]
+    fn try_to_crope(&self) -> Result<CRope<'_>, InteriorNulError> {
+        CRope::try_from_bytes(self.as_bytes())
+    }
+}
+
+impl TryToCRope for String {
+    #[inline]
+    fn try_to_crope(&self) -> Result<CRope<'_>, InteriorNulError> {
+        CRope::try_from_bytes(self.as_bytes())
+    }
+}
+
+impl TryToCRope for [u8] {
+    #[inline]
+    fn try_to_crope(&self) -> Result<CRope<'_>, InteriorNulError> {
+        CRope::try_from_bytes(self)
+    }
+}
+
+impl<const N: usize> TryToCRope for [u8; N] {
+    #[inline]
+    fn try_to_crope(&self) -> Result<CRope<'_>, InteriorNulError> {
+        CRope::try_from_bytes(self.as_slice())
+    }
+}
+
+impl TryToCRope for Vec<u8> {
+    #[inline]
+    fn try_to_crope(&self) -> Result<CRope<'_>, InteriorNulError> {
+        CRope::try_from_bytes(self.as_slice())
+    }
+}
+
+impl TryToCRope for Path {
+    #[inline]
+    fn try_to_crope(&self) -> Result<CRope<'_>, InteriorNulError> {
+        CRope::try_from_bytes(self.as_os_str().as_bytes())
+    }
+}
+
+impl TryToCRope for PathBuf {
+    #[inline]
+    fn try_to_crope(&self) -> Result<CRope<'_>, InteriorNulError> {
+        CRope::try_from_bytes(self.as_os_str().as_bytes())
+    }
+}
+
+impl TryToCRope for OsStr {
+    #[inline]
+    fn try_to_crope(&self) -> Result<CRope<'_>, InteriorNulError> {
+        CRope::try_from_bytes(self.as_bytes())
+    }
+}
+
+impl TryToCRope for OsString {
+    #[inline]
+    fn try_to_crope(&self) -> Result<CRope<'_>, InteriorNulError> {
+        CRope::try_from_bytes(self.as_bytes())
+    }
+}
+
+impl TryToCRope for Cow<'_, str> {
+    #[inline]
+    fn try_to_crope(&self) -> Result<CRope<'_>, InteriorNulError> {
+        CRope::try_from_bytes(self.as_bytes())
+    }
+}
+
+impl TryToCRope for Cow<'_, [u8]> {
+    #[inline]
+    fn try_to_crope(&self) -> Result<CRope<'_>, InteriorNulError> {
+        CRope::try_from_bytes(self.as_ref())
     }
 }
 
@@ -511,5 +619,64 @@ mod tests {
             err.to_string(),
             "String contains null byte at position 3 in data: '\"bad\\0\"'"
         );
+    }
+
+    #[test]
+    fn test_try_to_crope_all_types() {
+        let s: &str = "hello";
+        assert_eq!(s.try_to_crope().unwrap().to_vec(), b"hello\0");
+        assert_eq!(s.to_crope().to_vec(), b"hello\0");
+
+        let string = String::from("world");
+        assert_eq!(string.try_to_crope().unwrap().to_vec(), b"world\0");
+
+        let bytes: &[u8] = b"\xff\xfe";
+        assert_eq!(bytes.try_to_crope().unwrap().to_vec(), b"\xff\xfe\0");
+
+        let arr = b"abc";
+        assert_eq!(arr.try_to_crope().unwrap().to_vec(), b"abc\0");
+
+        let vec = b"vec".to_vec();
+        assert_eq!(vec.try_to_crope().unwrap().to_vec(), b"vec\0");
+
+        let path = Path::new("/tmp/x");
+        assert_eq!(path.try_to_crope().unwrap().to_vec(), b"/tmp/x\0");
+
+        let path_buf = PathBuf::from("/etc/hosts");
+        assert_eq!(path_buf.try_to_crope().unwrap().to_vec(), b"/etc/hosts\0");
+
+        let os_str = OsStr::new("osstr");
+        assert_eq!(os_str.try_to_crope().unwrap().to_vec(), b"osstr\0");
+
+        let os_string = OsString::from("osstring");
+        assert_eq!(os_string.try_to_crope().unwrap().to_vec(), b"osstring\0");
+
+        let cow_str: Cow<'_, str> = Cow::Borrowed("cow");
+        assert_eq!(cow_str.try_to_crope().unwrap().to_vec(), b"cow\0");
+
+        let cow_bytes: Cow<'_, [u8]> = Cow::Owned(b"cb".to_vec());
+        assert_eq!(cow_bytes.try_to_crope().unwrap().to_vec(), b"cb\0");
+    }
+
+    #[test]
+    fn test_try_to_crope_errors_and_result_ext() {
+        let err = "bad\0apple".try_to_crope().unwrap_err();
+        assert_eq!(err.position, 3);
+        assert_eq!(err.bytes, b"bad\0apple");
+
+        assert_eq!(
+            "bad\0apple".try_to_crope().nix().unwrap_err(),
+            nix::Error::EINVAL
+        );
+        assert_eq!(
+            "bad\0apple".try_to_crope().io().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "String contains null byte at position 3")]
+    fn test_to_crope_panics_on_interior_nul() {
+        "foo\0bar".to_crope();
     }
 }
