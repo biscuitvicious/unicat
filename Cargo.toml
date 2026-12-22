@@ -9,6 +9,7 @@ description = "Unicode-aware strings: measuring, truncating, zero-copy ropes, an
 publish = false
 
 [dependencies]
+libc = "0.2"
 nix = "0.31.3"
 thiserror = "2.0.19"
 unicode-segmentation = "1"

@@ -2562,10 +2562,16 @@ impl<'a> CRope<'a> {
 fn find_nul_byte(rope: ByteRope<'_>) -> Option<usize> {
     let mut offset = 0;
     for chunk in rope.chunks() {
-        if let Some(rel) = chunk.iter().position(|&b| b == 0) {
-            return Some(offset + rel);
+        if !chunk.is_empty() {
+            // SAFETY: `chunk` is valid for reads of `chunk.len()` bytes, and a
+            // non-null return from `memchr` points within `chunk`.
+            let found = unsafe { libc::memchr(chunk.as_ptr().cast(), 0, chunk.len()) };
+            if !found.is_null() {
+                let rel = unsafe { found.cast::<u8>().offset_from(chunk.as_ptr()) } as usize;
+                return Some(offset + rel);
+            }
+            offset += chunk.len();
         }
-        offset += chunk.len();
     }
     None
 }
