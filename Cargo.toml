@@ -10,6 +10,6 @@ publish = false
 
 [dependencies]
 libc = "0.2"
-nix = "0.31.3"
-thiserror = "2.0.19"
+nix = "0.32.0"
+thiserror = "2.0.27"
 unicode-segmentation = "1"
